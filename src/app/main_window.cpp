@@ -82,7 +82,8 @@ constexpr wchar_t kTextStateRunningFormat[] = L"동작 중 · 지연 약 %.0fms 
 // 엔진 SameDevice인데 원본이 '기본 장치 따라가기'일 때: 사용자가 고른 게 아니라 윈도우 출력이 바뀐 것이다
 constexpr wchar_t kTextSameDeviceFollow[] =
     L"윈도우 소리 출력이 보낼 장치와 같아졌어요. 윈도우 소리 출력을 다른 장치로 바꾸면 자동으로 다시 시작해요.";
-// 엔진 TargetMissing·SourceMissing인데 정규화한 이름이 같은 장치가 연결돼 있을 때 (포트를 옮겨 ID가 바뀐 경우)
+// 엔진 TargetMissing·SourceMissing인데 옮겨 꽂은 그 장치일 수 있는 같은 이름 장치가 연결돼 있을 때 (포트를 옮겨 ID가
+// 바뀌었을 수 있는데 하나로 정하지 못해 자동으로 다시 연결하지 않은 경우. 쌍둥이를 세는지는 waitingText 참고)
 constexpr wchar_t kTextSameNameElsewhere[] = L"같은 이름의 장치가 다른 곳에 연결돼 있어요. 목록에서 다시 골라 주세요.";
 constexpr wchar_t kTextStartOnLaunch[] = L"프로그램을 켜면 바로 시작";
 constexpr wchar_t kTextAutostart[] = L"윈도우 켤 때 자동 실행";
@@ -676,7 +677,8 @@ void MainWindow::applySourceSelection() {
     settings_.followDefaultSource = follow;
     settings_.sourceId = id;
     settings_.sourceName = name;
-    // 고정 원본을 직접 고르면 지금 함께 연결된 장치들로 peers를 새로 잡는다 (전 장치의 peers는 이 장치와 상관없다).
+    // 고정 원본을 직접 고르면 peers를 지금 목록으로 새로 잡는다 (전 장치의 peers는 이 장치와 상관없다): 고른 장치가
+    // 연결돼 있으면 그 ID와 함께 연결된 같은 이름 장치(쌍둥이), 아니면 빈 목록(본 적 없음).
     // 기본 장치 따라가기는 다시 찾을 저장 장치가 없으므로 비운다.
     if (follow) {
         settings_.sourcePeers.clear();
@@ -713,7 +715,8 @@ void MainWindow::applyTargetSelection() {
 
     settings_.targetId = id;
     settings_.targetName = name;
-    // 직접 고른 장치는 지금 함께 연결된 장치들로 peers를 새로 잡는다 (전 장치의 peers는 버린다. 비우면 빈 목록)
+    // 직접 고른 장치는 peers를 지금 목록으로 새로 잡는다 (전 장치의 peers는 버린다): 연결돼 있으면 그 ID와 함께
+    // 연결된 같은 이름 장치(쌍둥이), 아니면(비웠거나 연결 안 된 장치를 골랐다) 빈 목록(본 적 없음)
     settings_.targetPeers = peersFromActive(namedDevices(), id);
     logLine(L"보낼 장치 바꿈: %ls", id.empty() ? L"(없음)" : name.c_str());
     saveNow();
@@ -800,9 +803,9 @@ std::wstring MainWindow::waitingText(const EngineStatus& st) const {
     if (st.code == EngineCode::SameDevice && settings_.followDefaultSource) return kTextSameDeviceFollow;
     // 저장된 장치가 없는데 이름이 같은 장치가 연결돼 있으면 다른 포트에 꽂아 ID가 바뀐 것일 수 있다.
     // (하나로 정할 수 있었으면 refreshDevices가 이미 그 장치로 바꿨다. 후보가 둘 이상이거나, 원본·대상과 겹치거나,
-    //  저장된 장치를 함께 본 기록(peers)이 없어 쌍둥이와 구별할 수 없어 바꾸지 않은 경우)
-    // 저장된 장치와 함께 연결돼 있던 적이 있는 장치(peers)와 다른 칸에 직접 고른 장치는 옮겨 꽂은 그 장치일 수
-    // 없으므로 빼고 센다.
+    //  저장된 장치를 연결된 채로 본 적이 없어(peers에 저장된 ID가 없어) 쌍둥이와 구별할 수 없어 바꾸지 않은 경우)
+    // 저장된 장치와 같은 이름으로 함께 연결돼 있던 쌍둥이(peers)와 다른 칸에 직접 고른 장치는 옮겨 꽂은 그 장치일 수
+    // 없으므로 빼고 센다. 본 적이 없으면 쌍둥이 기록을 믿을 수 없어 같은 이름 장치를 모두 센다 (sameNameDeviceElsewhere).
     if (st.code == EngineCode::TargetMissing &&
         sameNameDeviceElsewhere(namedDevices(), settings_.targetId, settings_.targetName,
                                 settings_.followDefaultSource ? std::wstring() : settings_.sourceId,
@@ -1160,23 +1163,32 @@ bool MainWindow::rememberDeviceNames() {
     return changed;
 }
 
-// 고른 장치가 연결돼 있으면 지금 함께 연결된 장치들을 그 칸의 peers에 더한다 (대상은 늘, 원본은 고정일 때).
-// 함께 연결돼 있던 장치는 나중에 고른 장치가 빠졌을 때 옮겨 꽂은 그 장치로 오인하지 않는다 (core/device_match.h).
+// 고른 장치(대상은 늘, 원본은 고정일 때)의 peers를 지금 목록으로 고친다 (notePeers, core/device_match.h).
+// 고른 장치가 연결돼 있으면 그 ID(본 적 있음)와 지금 함께 연결된 같은 이름 장치(쌍둥이)를 더한다. 쌍둥이는 나중에
+// 고른 장치가 빠졌을 때 옮겨 꽂은 그 장치로 오인하지 않는다. 이름이 다른 장치는 더하지 않는다.
+// 쌍둥이로 기록된 장치가 지금 다른 이름으로 연결돼 있으면(그 HDMI 출력에 다른 모니터 등) 빼는데, 고른 장치가 빠져
+// 있으면 저장된 이름과 비교한다.
 // 바뀌었으면 true (저장은 부른 쪽이 한다). rememberDeviceNames 뒤, reconnectMovedDevices 전에 부른다.
 bool MainWindow::noteSelectionPeers(const std::vector<NamedDevice>& active) {
-    bool changed = notePeers(&settings_.targetPeers, active, settings_.targetId);
-    if (!settings_.followDefaultSource && notePeers(&settings_.sourcePeers, active, settings_.sourceId)) changed = true;
+    bool changed = notePeers(&settings_.targetPeers, active, settings_.targetId, settings_.targetName);
+    if (!settings_.followDefaultSource &&
+        notePeers(&settings_.sourcePeers, active, settings_.sourceId, settings_.sourceName)) {
+        changed = true;
+    }
     return changed;
 }
 
 // 같은 장치를 다른 USB 포트나 그래픽카드의 다른 HDMI 출력에 꽂으면 엔드포인트 ID가 바뀌어, 저장된 ID로만
-// 찾으면 다시는 자동으로 시작하지 않는다. 저장된 ID가 목록에 없을 때, 이름이 같고 저장된 장치와 함께 연결돼
-// 있던 적이 없는(peers에 없는) 장치가 하나뿐이면 그 장치로 바꾼다 (findMovedDevice).
-// 이름만 같은 다른 장치(같은 모델 둘)는 저장된 장치와 함께 연결돼 있던 적이 있어 peers에 있으므로, 저장된 장치가
-// 잠깐 빠져도 그 장치로 바꾸지 않는다. peers가 비었으면(함께 본 기록이 없으면) 구별할 수 없어 바꾸지 않는다.
+// 찾으면 다시는 자동으로 시작하지 않는다. 저장된 ID가 목록에 없을 때, 이름이 같고 쌍둥이로 기록되지 않은(peers에
+// 없는) 장치가 하나뿐이면 그 장치로 바꾼다 (findMovedDevice).
+// 쌍둥이(같은 모델 둘)는 저장된 장치와 같은 이름으로 함께 연결돼 있던 적이 있어 peers에 있으므로, 저장된 장치가
+// 잠깐 빠져도 그 장치로 바꾸지 않는다. 이름이 다른 장치는 기록하지 않으므로, 그래픽카드의 다른 출력에 다른 모니터가
+// 함께 연결돼 있었어도 나중에 그 출력으로 옮긴 장치를 찾는다. 저장된 장치를 연결된 채로 본 적이 없으면(peers에
+// 저장된 ID가 없으면) 쌍둥이를 가릴 수 없어 바꾸지 않는다.
 // 바꿨으면 true (저장과 엔진 다시 시작은 부른 쪽이 한다). noteSelectionPeers 뒤에 부른다.
-// - 바꿀 때 옛 peers는 그대로 두고 새 ID 기준으로 지금 함께 연결된 장치를 더한다 (쌍둥이가 그 순간 빠져 있어도
-//   잊지 않게). 옛 ID는 peers에 넣지 않는다: 장치를 원래 포트로 되돌리면 그 ID로 다시 찾아야 한다.
+// - 바꿀 때 notePeersAfterMove로 옛 ID를 peers에서 빼고 새 ID 기준으로 기록한다. 쌍둥이 기록은 그대로 둔다
+//   (쌍둥이가 그 순간 빠져 있어도 잊지 않게). 옛 ID는 옮겨 꽂기 전의 같은 장치라 쌍둥이가 아니다: 장치를 원래
+//   포트로 되돌리면 그 ID로 다시 찾아야 한다.
 // - 되풀이하지 않는다: 바꾼 ID는 지금 연결된 장치라 다음 갱신에서는 목록에 있어 다시 찾지 않는다.
 //   그 장치가 다시 빠지고 예전 장치가 돌아오면 그때 한 번 더 바뀔 뿐이다 (장치 변경마다 많아야 한 번).
 // - 원본과 대상이 같아지지 않는다: 대상 후보는 지금 원본(고정 원본, 따라가기면 지금 기본 장치)이 아니어야 하고,
@@ -1189,11 +1201,12 @@ bool MainWindow::reconnectMovedDevices(const std::vector<NamedDevice>& active) {
         findMovedDevice(active, settings_.targetId, settings_.targetName, sourceNow, settings_.targetPeers);
     if (movedTarget >= 0) {
         const NamedDevice& found = active[static_cast<std::size_t>(movedTarget)];
+        const std::wstring oldTargetId = settings_.targetId;
         logLine(L"보낼 장치의 ID가 바뀌어 이름이 같은 장치로 다시 연결: \"%ls\" [%ls] -> [%ls]", found.name.c_str(),
-                settings_.targetId.c_str(), found.id.c_str());
+                oldTargetId.c_str(), found.id.c_str());
         settings_.targetId = found.id;
         settings_.targetName = found.name;
-        notePeers(&settings_.targetPeers, active, settings_.targetId);
+        notePeersAfterMove(&settings_.targetPeers, active, oldTargetId, settings_.targetId);
         changed = true;
     }
     if (!settings_.followDefaultSource) {
@@ -1201,11 +1214,12 @@ bool MainWindow::reconnectMovedDevices(const std::vector<NamedDevice>& active) {
             findMovedDevice(active, settings_.sourceId, settings_.sourceName, settings_.targetId, settings_.sourcePeers);
         if (movedSource >= 0) {
             const NamedDevice& found = active[static_cast<std::size_t>(movedSource)];
+            const std::wstring oldSourceId = settings_.sourceId;
             logLine(L"원본 장치의 ID가 바뀌어 이름이 같은 장치로 다시 연결: \"%ls\" [%ls] -> [%ls]", found.name.c_str(),
-                    settings_.sourceId.c_str(), found.id.c_str());
+                    oldSourceId.c_str(), found.id.c_str());
             settings_.sourceId = found.id;
             settings_.sourceName = found.name;
-            notePeers(&settings_.sourcePeers, active, settings_.sourceId);
+            notePeersAfterMove(&settings_.sourcePeers, active, oldSourceId, settings_.sourceId);
             changed = true;
         }
     }
