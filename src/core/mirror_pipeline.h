@@ -17,9 +17,11 @@ namespace sm {
 struct PipelineConfig {
     StreamFormat input;            // 루프백 캡처 형식
     StreamFormat output;           // 대상 장치 렌더 형식
-    double targetBufferMs = 20.0;  // 목표 채움 (입력 기준 ms)
+    // 리샘플러 lookahead 위에 더 둘 목표 채움 (입력 기준 ms). 파이프라인이 맞추는 목표 채움은
+    // 이 값 + lookahead(taps/2 입력 프레임)이고, 이 값이 그대로 패킷 지터를 견디는 여유가 된다
+    double targetBufferMs = 20.0;
     double maxExtraMs = 200.0;     // 목표보다 이만큼 더 쌓이면 재동기화
-    int resamplerTaps = 64;
+    int resamplerTaps = 64;        // 리샘플러가 짝수 8..256으로 맞춘다
     size_t maxPacketFrames = 48000;  // pushCapture 한 번에 처리하는 최대 프레임 (넘으면 나눠 처리)
 };
 
@@ -59,6 +61,10 @@ public:
 
 private:
     // --- private 멤버는 구현에 맞게 바꿔도 된다 ---
+    // 리샘플러를 base 설정에 capacity = ceil(설정 목표 + taps/2 + 넘침 여유) + 패킷 하나 + taps로 configure한다.
+    // capacity가 너무 크거나 리샘플러가 줄였으면(한계 초과) false.
+    // configure()에서 cfg_와 maxExtraFrames_를 정한 뒤에만 부른다 (할당한다)
+    bool configureResampler(const ResamplerConfig& base, double baseTargetFrames, int taps);
     // 이번 render가 꺼낼 출력 frames를 만드는 데 드는 입력 프레임 수 (지금 비율 기준)
     double inputNeededFor(size_t frames) const;
     // 이번 render가 need만큼 꺼낸 뒤 total(= buffered + lag)이 목표가 되도록 앞쪽을 버린다.
@@ -92,7 +98,7 @@ private:
     size_t renderChunkFrames_ = 0;  // render 한 번에 변환하는 최대 출력 프레임 (넘으면 나눠 처리)
     size_t inFrameBytes_ = 0;
     size_t outFrameBytes_ = 0;
-    double targetFrames_ = 0;    // 목표 채움 (입력 프레임)
+    double targetFrames_ = 0;    // 목표 채움 (입력 프레임) = 설정 목표 + 리샘플러 lookahead
     double maxExtraFrames_ = 0;  // 목표보다 이만큼 더 쌓이면 넘침
     double tolFrames_ = 0;       // 다시 맞추기 허용 오차 (5ms)
     double maxLagFrames_ = 0;    // lag 상한 (= maxPacketFrames)

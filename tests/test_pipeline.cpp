@@ -45,7 +45,12 @@ using sm::StreamFormat;
 namespace {
 
 constexpr double kTargetMs = 20.0;    // 계획서 기본 목표 채움
-constexpr double kFillTolMs = 12.0;   // 시뮬레이션 채움 범위: 목표 +-12ms
+// 파이프라인이 실제로 맞추는 목표 채움 = 설정 목표 + 리샘플러 lookahead(taps/2 입력 프레임).
+// 기본 64탭, 48kHz면 32프레임 = 0.667ms (992프레임 = 20.667ms)
+constexpr double kFlowTargetMs = kTargetMs + 32.0 / 48.0;
+// 시뮬레이션 채움 범위: 목표 +-12ms. (긴 시뮬레이션은 16탭이라 채움이 lookahead 8프레임(0.17ms)만큼
+// 위에서 돈다. 범위가 넓어 기준은 설정 목표 그대로 둔다)
+constexpr double kFillTolMs = 12.0;
 constexpr double kRate = 48000.0;
 constexpr double kTwoPi = 6.283185307179586476925286766559;
 
@@ -207,11 +212,21 @@ void printEngineSim(const std::string& name, const SimResult& r) {
     os << "    info engine_like " << name << ": fill " << r.minBufferedMs << ".." << r.maxBufferedMs << " ms, under "
        << r.underruns << ", starved " << r.deviceStarved << ", lag " << lagStateText(r);
     if (r.lagOff) os << " at " << r.lagOffAtSec << " s";
+    if (!r.lagApplied) os << " (never applied)";
     os << ", raw lag " << r.minRawLagMs << ".." << r.maxRawLagMs << " ms | final: under " << r.finalStats.underruns
        << ", over " << r.finalStats.overflows << ", buffered " << r.finalStats.bufferedMs << " ms, drift "
        << r.finalStats.driftPpm << " ppm";
     std::printf("%s\n", os.str().c_str());
     std::fflush(stdout);
+}
+
+// 엔진과 같은 설정의 시뮬레이션이 끊김 없이 흘렀는지 (모자람 0, 대상 굶음 0, 끝에 흐르는 중). 아니면 실패를 알린다
+void checkEngineSimClean(const std::string& name, const SimResult& r, const char* file, int line) {
+    if (r.underruns == 0u && r.deviceStarved == 0u && r.finalStats.flowing) return;
+    ::sm_test::reportFailure(file, line,
+                             "engine_like " + name + ": underruns " + std::to_string(r.underruns) +
+                                 ", deviceStarved " + std::to_string(r.deviceStarved) + ", flowing " +
+                                 (r.finalStats.flowing ? "1" : "0") + " (expected 0, 0, 1)");
 }
 
 }  // namespace
@@ -269,7 +284,8 @@ SM_TEST(pipeline_primes_then_flows) {
     std::vector<float> out(480 * 2, 9.0f);
     const auto silent = [&out]() { return std::all_of(out.begin(), out.end(), [](float v) { return v == 0.0f; }); };
 
-    // 흐름은 이번 render가 꺼낼 양(480)을 빼고도 목표(960)가 남을 때 시작한다. 그 전에는 무음
+    // 목표 채움 = 설정 목표 960 + 리샘플러 lookahead 32(64탭 / 2) = 992프레임.
+    // 흐름은 이번 render가 꺼낼 양(480)을 빼고도 목표가 남을 때 시작한다. 그 전에는 무음
     p.pushCapture(tone.next(480).data(), 480, false);
     CHECK_NEAR(p.bufferedMs(), 10.0, 1e-9);
     p.render(out.data(), 480);
@@ -280,14 +296,19 @@ SM_TEST(pipeline_primes_then_flows) {
     CHECK(silent());
     CHECK(!p.stats().flowing);
     CHECK_NEAR(p.stats().bufferedMs, 20.0, 1e-9);  // priming 중에는 지금 채움
+    // 1440이면 꺼낸 뒤 960이라 목표(992)에 lookahead만큼 모자라 아직 무음
+    p.pushCapture(tone.next(480).data(), 480, false);
+    p.render(out.data(), 480);
+    CHECK(silent());
+    CHECK(!p.stats().flowing);
 
-    // 1440이 쌓이면 시작한다: 꺼낸 뒤 목표(20ms)가 남고, 5ms 페이드인이라 첫 표본은 0
+    // 1920이 쌓이면 시작한다: 448을 버리고 꺼낸 뒤 목표(992)가 남는다. 5ms 페이드인이라 첫 표본은 0
     p.pushCapture(tone.next(480).data(), 480, false);
     p.render(out.data(), 480);
     CHECK(p.stats().flowing);
     CHECK_EQ(out[0], 0.0f);
-    CHECK_NEAR(p.bufferedMs(), kTargetMs, 1e-9);
-    CHECK_NEAR(p.stats().bufferedMs, kTargetMs, 1e-9);  // 제어기는 꺼낸 뒤 total로 시작한다
+    CHECK_NEAR(p.bufferedMs(), kFlowTargetMs, 1e-9);
+    CHECK_NEAR(p.stats().bufferedMs, kFlowTargetMs, 1e-9);  // 제어기는 꺼낸 뒤 total로 시작한다
     CHECK_EQ(p.stats().driftPpm, 0.0);
     const double level = rms(out.data() + 240 * 2, 240, 2, 0);
     CHECK_NEAR(level, 0.5 / std::sqrt(2.0), 0.02);
@@ -297,9 +318,53 @@ SM_TEST(pipeline_primes_then_flows) {
     MirrorPipeline q;
     CHECK(q.configure(stereoConfig()));
     q.pushCapture(tone.next(960).data(), 960, false);
-    q.render(out.data(), 480, 600.0);  // total = 960 + 600, 꺼낸 뒤 1080 -> 120 버림
+    q.render(out.data(), 480, 600.0);  // total = 960 + 600, 꺼낸 뒤 1080 -> 88 버림
     CHECK(q.stats().flowing);
-    CHECK_NEAR(q.bufferedMs() * 48.0 + 600.0, 960.0, 1.0);
+    CHECK_NEAR(q.bufferedMs() * 48.0 + 600.0, 992.0, 1.0);
+}
+
+SM_TEST(pipeline_target_includes_resampler_lookahead) {
+    // 목표 채움 = 설정 목표 + 리샘플러 lookahead(taps/2 입력 프레임). pull 뒤 total을 목표에 맞추고, 다음 pull에는
+    // need + lookahead가 있어야 하므로, 이렇게 해야 설정 목표가 그대로 패킷 지터를 견디는 여유가 된다.
+    // 8kHz 모노 -> 48kHz 스테레오, 64탭: lookahead 32프레임 = 4ms. 짧게(15ms)면 흐르는 중 채움은 19ms다
+    // (설정 목표만 맞추면 15ms이고, 실제 여유는 15 - 4 = 11ms뿐이다).
+    PipelineConfig cfg;
+    cfg.input = StreamFormat{8000, 1, 0, SampleType::Float32};
+    cfg.output = StreamFormat{48000, 2, 0x3, SampleType::Float32};
+    cfg.targetBufferMs = 15.0;
+    cfg.resamplerTaps = 64;
+    MirrorPipeline p;
+    CHECK(p.configure(cfg));
+    ToneFeeder tone(440.0, 8000.0, 1, 0.5f);
+    std::vector<float> out(480 * 2);
+
+    // 10ms(입력 80, 출력 480)씩 번갈아 한다. 흐름은 꺼낸 뒤 목표 152(= 120 + 32)가 남을 때 시작한다:
+    // 80, 160이 쌓였을 때는 아직 무음이고, 240이면 8을 버리고 시작해 꺼낸 뒤 152가 남는다
+    for (int i = 0; i < 2; ++i) {
+        p.pushCapture(tone.next(80).data(), 80, false);
+        p.render(out.data(), 480);
+        CHECK(!p.stats().flowing);
+    }
+    p.pushCapture(tone.next(80).data(), 80, false);
+    p.render(out.data(), 480);
+    CHECK(p.stats().flowing);
+    CHECK_NEAR(p.bufferedMs(), 19.0, 1e-9);
+    CHECK_NEAR(p.stats().bufferedMs, 19.0, 1e-9);
+
+    // 2초 동안 흘려도 render 직후 채움은 19ms에 머물고 끊기지 않는다
+    double lo = 1e9;
+    double hi = -1e9;
+    for (int i = 0; i < 200; ++i) {
+        p.pushCapture(tone.next(80).data(), 80, false);
+        p.render(out.data(), 480);
+        lo = std::min(lo, p.bufferedMs());
+        hi = std::max(hi, p.bufferedMs());
+    }
+    CHECK_EQ(p.stats().underruns, uint64_t{0});
+    CHECK(p.stats().flowing);
+    CHECK_BETWEEN(lo, 19.0 - 0.01, 19.0 + 0.01);
+    CHECK_BETWEEN(hi, 19.0 - 0.01, 19.0 + 0.01);
+    CHECK_NEAR(p.stats().bufferedMs, 19.0, 0.01);
 }
 
 SM_TEST(pipeline_underrun_fades_out_and_reprimes) {
@@ -348,7 +413,7 @@ SM_TEST(pipeline_overflow_trims_to_target) {
     CHECK_EQ(s.overflows, uint64_t{1});
     CHECK_EQ(s.underruns, uint64_t{0});
     CHECK(s.flowing);
-    CHECK_BETWEEN(p.bufferedMs(), kTargetMs - 12.0, kTargetMs + 1.0);
+    CHECK_BETWEEN(p.bufferedMs(), kFlowTargetMs - 12.0, kFlowTargetMs + 1.0);
     // 다음 render에서는 더 세지 않는다
     p.pushCapture(tone.next(480).data(), 480, false);
     p.render(out.data(), 480);
@@ -371,7 +436,7 @@ SM_TEST(pipeline_discontinuity_resyncs_to_target) {
     CHECK_EQ(s.discontinuities, uint64_t{1});
     CHECK_EQ(s.overflows, uint64_t{0});
     CHECK_EQ(s.underruns, uint64_t{0});
-    CHECK_BETWEEN(p.bufferedMs(), kTargetMs - 12.0, kTargetMs + 1.0);
+    CHECK_BETWEEN(p.bufferedMs(), kFlowTargetMs - 12.0, kFlowTargetMs + 1.0);
 
     // 목표 근처일 때 불연속은 버리지 않는다 (요청은 한 번 쓰고 지운다)
     p.pushCapture(tone.next(480).data(), 480, false);
@@ -392,24 +457,63 @@ SM_TEST(pipeline_discontinuity_resyncs_to_target) {
     s = p.stats();
     CHECK_EQ(s.underruns, uint64_t{0});
     CHECK(s.flowing);
-    CHECK_BETWEEN(p.bufferedMs(), kTargetMs - 1.0, kTargetMs + 1.0);
+    CHECK_BETWEEN(p.bufferedMs(), kFlowTargetMs - 1.0, kFlowTargetMs + 1.0);
 }
 
 SM_TEST(pipeline_push_drops_oldest_when_full) {
     PipelineConfig cfg = stereoConfig();
-    cfg.maxPacketFrames = 4800;  // capacity = 960 + 9600 + 4800 + 64 = 15424
+    // capacity = 목표(960 + lookahead 32) + 넘침 여유 9600 + 패킷 하나 4800 + taps 64 = 15456
+    cfg.maxPacketFrames = 4800;
     MirrorPipeline p;
     CHECK(p.configure(cfg));
-    // render 없이 계속 쌓으면 capacity에서 멈추고 (가장 오래된 것을 버림) 넘침은 render 때 센다
+    // render 없이 계속 쌓으면 capacity에서 멈추고 (가장 오래된 것을 버림) 넘침은 render 때 센다.
+    // 패킷이 정수 프레임이라 가득 차면 정확히 capacity다
     std::vector<float> in(4800 * 2, 0.25f);
     for (int i = 0; i < 10; ++i) p.pushCapture(in.data(), 4800, false);
-    CHECK_BETWEEN(p.bufferedMs(), 15424.0 / 48.0 - 100.0, 15424.0 / 48.0);
+    CHECK_NEAR(p.bufferedMs(), 15456.0 / 48.0, 1e-9);
     CHECK_EQ(p.stats().overflows, uint64_t{0});
     // 패킷이 maxPacketFrames보다 커도 나눠서 받는다
     std::vector<float> large(12000 * 2, 0.25f);
     p.reset();
     p.pushCapture(large.data(), 12000, false);
     CHECK_NEAR(p.bufferedMs(), 250.0, 1e-9);
+}
+
+SM_TEST(pipeline_lookahead_follows_adjusted_taps) {
+    // 리샘플러는 탭 수를 짝수 8..256으로 맞춘다. 목표 채움(설정 목표 + lookahead)과
+    // capacity(>= 목표 + 넘침 여유 + 패킷 하나 + taps)는 맞춘 탭 수로 잡아야 한다.
+    //   0 -> 8탭: 목표 960 + 4 = 964, capacity = 964 + 9600 + 4800 + 8 = 15372
+    //   63 -> 64탭: 목표 992, capacity = 992 + 9600 + 4800 + 64 = 15456
+    //   1000 -> 256탭: 목표 960 + 128 = 1088, capacity >= 1088 + 9600 + 4800 + 256 = 15744
+    struct Case {
+        int taps;
+        double targetFrames;
+        double minCapacityFrames;
+        bool exact;  // capacity가 정확히 최솟값인지 (설정한 탭 수가 맞춘 탭 수보다 크면 더 넉넉하다)
+    };
+    const Case cases[3] = {{0, 964.0, 15372.0, true}, {63, 992.0, 15456.0, true}, {1000, 1088.0, 15744.0, false}};
+    for (const Case& c : cases) {
+        PipelineConfig cfg = stereoConfig();
+        cfg.resamplerTaps = c.taps;
+        cfg.maxPacketFrames = 4800;
+        MirrorPipeline p;
+        CHECK(p.configure(cfg));
+        // 흐름을 시작한 render 뒤 채움 = 목표 (lag 0)
+        ToneFeeder tone(1000.0, kRate, 2, 0.5f);
+        std::vector<float> out;
+        startFlowing(p, tone, out);
+        CHECK(p.stats().flowing);
+        CHECK_NEAR(p.bufferedMs() * 48.0, c.targetFrames, 1e-6);
+        // render 없이 가득 채우면 capacity
+        p.reset();
+        std::vector<float> in(4800 * 2, 0.25f);
+        for (int i = 0; i < 10; ++i) p.pushCapture(in.data(), 4800, false);
+        if (c.exact) {
+            CHECK_NEAR(p.bufferedMs() * 48.0, c.minCapacityFrames, 1e-6);
+        } else {
+            CHECK(p.bufferedMs() * 48.0 >= c.minCapacityFrames);
+        }
+    }
 }
 
 SM_TEST(pipeline_integer_output_fills_exactly) {
@@ -427,8 +531,9 @@ SM_TEST(pipeline_integer_output_fills_exactly) {
                           [](unsigned char b) { return b == 0; }));
         CHECK(std::all_of(out.begin() + static_cast<std::ptrdiff_t>(480 * frameBytes), out.end(),
                           [](unsigned char b) { return b == 0xAB; }));
+        // 꺼낼 480 + 목표 992(20ms + lookahead 32)가 쌓이면 흐름이 시작한다
         ToneFeeder tone(1000.0, kRate, 2, 0.5f);
-        p.pushCapture(tone.next(1440).data(), 1440, false);
+        p.pushCapture(tone.next(1472).data(), 1472, false);
         p.render(out.data(), 480);
         CHECK(p.stats().flowing);
         CHECK(std::any_of(out.begin(), out.begin() + static_cast<std::ptrdiff_t>(480 * frameBytes),
@@ -805,10 +910,11 @@ SM_TEST(pipeline_engine_like_no_underruns) {
     //   jitter2 - 패킷 도착·렌더 이벤트 지터 2ms
     //   bias10  - 보고된 패킷 타임스탬프가 실제보다 10ms 이르다 (측정 lag가 10ms 크다), 지터 1ms
     //   burst2  - 패킷이 두 개씩 묶여 한꺼번에 온다, 지터 1ms
-    // 기본 seed 하나만 본다. 알려진 한계: low/8k1/burst2는 seed 5~10에서 8~9초 무렵 모자람이 1번 난다
-    // (lag를 0으로 고정해도 같다. LagGuard 문제가 아니다). 렌더 이벤트와 묶음 도착이 지터 안에서 겹치는 동안
-    // (두 클럭 차이 100ppm이면 100초마다 약 10초) 채움이 4~5ms까지 내려가는데, 8kHz 입력은 리샘플러
-    // lookahead(64탭 / 2 = 32프레임)가 4ms라 여유가 없다. 48kHz 입력은 lookahead가 0.67ms라 끊기지 않는다.
+    // 기본 seed 하나만 보고, 처음 5초는 세지 않는다 (여러 seed는 아래 startup·low_8k_burst 테스트가 본다).
+    // 알려진 한계: 묶음 도착(burst2)은 '짧게'·'보통'에서 seed에 따라 흐름을 시작한 직후(처음 0.5초 안)
+    // 모자람이 몇 번 난다 (seed 1~10 가운데 3~4개에서 1~4번). lag를 아예 쓰지 않아도(useCaptureLag = false)
+    // seed마다 같은 때 같은 횟수로 나므로 LagGuard 문제가 아니고, 그 뒤 120초까지는 끊기지 않는다.
+    // (예전의 low/8k1/burst2 8~9초 무렵 모자람은 목표 채움에 리샘플러 lookahead를 더해 고쳤다)
     struct Mode {
         const char* name;
         sm::LatencyMode mode;
@@ -838,15 +944,54 @@ SM_TEST(pipeline_engine_like_no_underruns) {
                 const SimResult r = runSim(s);
                 const std::string name = std::string(m.name) + "/" + in.name + "/" + c.name;
                 printEngineSim(name, r);
-                if (r.underruns != 0u || r.deviceStarved != 0u || !r.finalStats.flowing) {
-                    ::sm_test::reportFailure(__FILE__, __LINE__,
-                                             "engine_like " + name + ": underruns " + std::to_string(r.underruns) +
-                                                 ", deviceStarved " + std::to_string(r.deviceStarved) +
-                                                 ", flowing " + (r.finalStats.flowing ? "1" : "0") +
-                                                 " (expected 0, 0, 1)");
-                }
+                checkEngineSimClean(name, r, __FILE__, __LINE__);
             }
         }
+    }
+}
+
+SM_TEST(pipeline_engine_like_startup_no_underruns) {
+    // 처음 측정 기간(LagGuard::kProbationSec)의 회귀 테스트. 보고된 타임스탬프가 10ms 이르면(bias10) 측정 lag가
+    // 상한을 넘어 LagGuard가 곧 끈다. 세션을 시작하자마자 lag를 쓰면 흐름이 버퍼를 lag만큼 덜 쌓은 채 시작하고,
+    // 끈 순간 total이 그만큼 줄어 모자랐다 (고치기 전: '짧게'·'보통' 모두 seed 1~10 가운데 3, 7, 8, 10에서
+    // 처음 1초 안에 1번). 처음 1초는 재기만 하고 lag 0을 쓰므로 시작부터 끊기지 않아야 하고,
+    // lag는 측정 기간 안에 꺼져 한 번도 쓰지 않는다.
+    struct Mode {
+        const char* name;
+        sm::LatencyMode mode;
+    };
+    const Mode modes[2] = {{"low", sm::LatencyMode::Low}, {"normal", sm::LatencyMode::Normal}};
+    for (const Mode& m : modes) {
+        for (uint32_t seed = 1; seed <= 10; ++seed) {
+            SimSpec s = engineLikeSim(m.mode, StreamFormat{48000, 2, 0x3, SampleType::Float32}, 3.0);
+            s.jitterMs = 1.0;
+            s.lagBiasMs = 10.0;
+            s.seed = seed;
+            s.statsFromSec = 0.0;
+            const SimResult r = runSim(s);
+            checkEngineSimClean(std::string(m.name) + "/48k2/bias10/seed" + std::to_string(seed), r, __FILE__,
+                                __LINE__);
+            CHECK(r.lagOff);
+            CHECK(r.lagOffReason == sm::LagOffReason::OutOfRange);
+            CHECK(r.lagOffAtSec < sm::LagGuard::kProbationSec);
+            CHECK(!r.lagApplied);
+        }
+    }
+}
+
+SM_TEST(pipeline_engine_like_low_8k_burst_across_seeds) {
+    // 목표 채움에 리샘플러 lookahead를 더한 것의 회귀 테스트. 8kHz 입력은 lookahead(64탭 / 2 = 32프레임)가 4ms라,
+    // 목표가 설정 목표('짧게' 15ms)뿐이면 다음 pull에 실제로 남는 여유가 15 - 4 = 11ms다. 패킷이 두 개씩 묶여
+    // 오면(burst2) 렌더 이벤트와 묶음 도착이 지터 안에서 겹치는 동안 여유가 바닥나 끊겼다
+    // (고치기 전: seed 1~10 가운데 5~10에서 7~10초 사이에 1번씩). 처음 5초는 보지 않는다
+    // (묶음 도착의 시작 모자람은 lag와 무관한 한계다. pipeline_engine_like_no_underruns 참고).
+    for (uint32_t seed = 1; seed <= 10; ++seed) {
+        SimSpec s = engineLikeSim(sm::LatencyMode::Low, StreamFormat{8000, 1, 0, SampleType::Float32}, 15.0);
+        s.jitterMs = 1.0;
+        s.burst = 2;
+        s.seed = seed;
+        const SimResult r = runSim(s);
+        checkEngineSimClean("low/8k1/burst2/seed" + std::to_string(seed), r, __FILE__, __LINE__);
     }
 }
 
@@ -875,7 +1020,8 @@ SM_TEST(pipeline_lag_guard_after_packet_gap) {
     printEngineSim("normal/48k2/gap5s", r);
     CHECK(r.lagOff);
     CHECK(r.lagOffReason == sm::LagOffReason::OutOfRange);
-    CHECK_BETWEEN(r.lagOffAtSec, 30.0, 30.1);  // 공백이 시작되고 곧 끈다 (그 전에는 켜져 있었다)
+    CHECK_BETWEEN(r.lagOffAtSec, 30.0, 30.1);  // 공백이 시작되고 곧 끈다
+    CHECK(r.lagApplied);                       // 그 전에는 처음 측정 기간을 지나 lag를 쓰고 있었다
     CHECK_EQ(r.finalStats.underruns, uint64_t{1});
     CHECK_EQ(r.underruns, uint64_t{0});
     CHECK_EQ(r.deviceStarved, uint64_t{0});

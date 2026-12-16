@@ -26,15 +26,17 @@ int resamplerTapsFor(double inRate, double outRate) {
 void LagGuard::configure(const LagGuardConfig& cfg) {
     const double rate = (cfg.srcRate > 0.0 && std::isfinite(cfg.srcRate)) ? cfg.srcRate : kDefaultRate;
     const double bufferMs = std::isfinite(cfg.bufferMs) ? cfg.bufferMs : 0.0;
-    const int taps = cfg.resamplerTaps > 0 ? cfg.resamplerTaps : 0;
-    const double lookaheadMs = static_cast<double>(taps / 2) * 1000.0 / rate;
     minFrames_ = kMinLagMs * rate / 1000.0;
-    maxFrames_ = std::max(0.0, bufferMs - lookaheadMs - kMarginMs) * rate / 1000.0;
+    // 리샘플러 lookahead는 파이프라인 목표 채움에 따로 더해지므로 여기서는 빼지 않는다
+    maxFrames_ = std::max(0.0, bufferMs - kMarginMs) * rate / 1000.0;
     enabled_ = true;
     reason_ = LagOffReason::None;
     offValue_ = 0.0;
     offAt_ = 0.0;
     lastLag_ = 0.0;
+    probing_ = false;
+    probeStartSec_ = 0.0;
+    applied_ = false;
     haveUnderrunBase_ = false;
     lastUnderruns_ = 0;
     havePrevIncrease_ = false;
@@ -49,6 +51,16 @@ double LagGuard::accept(double rawLagFrames, double nowSec) {
         return 0.0;
     }
     lastLag_ = std::max(0.0, rawLagFrames);
+    if (!applied_) {
+        // 처음 측정 기간: 첫 accept부터 kProbationSec 동안은 재기만 하고 0을 돌려준다.
+        // 시각이 NaN이면 비교가 거짓이라 기간이 끝나지 않는다 (lag 0 쪽이 안전하다)
+        if (!probing_) {
+            probing_ = true;
+            probeStartSec_ = nowSec;
+        }
+        if (!(nowSec - probeStartSec_ >= kProbationSec)) return 0.0;
+        applied_ = true;
+    }
     return lastLag_;
 }
 
@@ -65,7 +77,8 @@ void LagGuard::noteUnderruns(uint64_t underrunsTotal, double nowSec) {
     if (underrunsTotal == lastUnderruns_) return;
     const uint64_t increase = underrunsTotal - lastUnderruns_;
     lastUnderruns_ = underrunsTotal;
-    if (!enabled_) return;
+    // lag를 실제로 쓰는 동안만 센다 (꺼졌거나 처음 측정 기간이면 그 모자람은 lag 탓이 아니다)
+    if (!enabled_ || !applied_) return;
     const bool twiceInWindow = havePrevIncrease_ && nowSec - prevIncreaseAt_ <= kUnderrunWindowSec;
     if (increase >= 2 || twiceInWindow) {
         disable(LagOffReason::Underruns, lastLag_, nowSec);

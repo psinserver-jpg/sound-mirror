@@ -435,7 +435,7 @@ class MirrorPipeline { public:
   - `buffered` = `resampler.bufferedFrames()` (입력 프레임).
   - `lag` = render 인자 `captureLagFrames`를 `[0, maxPacketFrames]`로 자른 값. 원본 장치가 이미 재생했지만 아직 캡처 패킷으로 오지 않은 양이다(엔진이 패킷 타임스탬프로 계산한다). 모르면 0이다.
   - `total` = `buffered + lag`. **클럭 보정은 `total`로 한다.** `buffered`만 쓰면, 두 장치 주기의 위상이 천천히 바뀔 때 측정값이 한 패킷(10ms)만큼 톱니처럼 흔들린다. 그러면 제어기가 몇십 초마다 음정을 최대 0.1%씩 흔든다. `total`은 이 흔들림이 없다.
-  - `targetFrames = targetBufferMs·inRate/1000`, `maxExtraFrames = maxExtraMs·inRate/1000`, `tolFrames = 5ms·inRate/1000`.
+  - `targetFrames = targetBufferMs·inRate/1000`, `maxExtraFrames = maxExtraMs·inRate/1000`, `tolFrames = 5ms·inRate/1000`. (구현은 `targetFrames`에 리샘플러 lookahead `taps/2`를 더한다. 문서 끝 '구현 중 바뀐 점' 3 참고)
 - **내부 구성:**
   - 입력 경로: `toFloat` → `ChannelMapper`(입력 채널 → 출력 채널) → `StreamResampler`.
     - 리샘플러는 출력 채널 수, `in = input.sampleRate`, `out = output.sampleRate`, `taps = resamplerTaps`로 만든다.
@@ -685,6 +685,7 @@ class MirrorEngine { public:
        2. **캡처 지연(lag):** `QueryPerformanceCounter`를 100ns 단위로 바꾼 `now`로 계산한다.
           - `lag = (now − qpc)·srcRate/1e7 − n`(프레임). 음수는 0.
           - 타임스탬프를 못 쓰거나 lag가 `[−0.005·srcRate, 0.5·srcRate]` 밖이면, 이번 세션은 lag 0을 쓴다(기록 1회).
+          - (구현은 `LagGuard`가 정한다: 처음 1초는 재기만 하고 lag 0, 범위는 `[−5ms, 목표 버퍼 − 2ms]`, 끊김이 되풀이되면 끈다. 문서 끝 '구현 중 바뀐 점' 3 참고)
        3. **무음 유지:** 무음 유지 클라이언트를 `bufferFrames − padding`만큼 SILENT로 채운다.
        4. **대상 쓰기:**
           - `padding = GetCurrentPadding`. 첫 이벤트가 아닌데 `padding == 0`이면 장치가 굶은 것이므로 `noteDiscontinuity()`.
@@ -899,7 +900,10 @@ class TrayIcon { public: bool add(HWND hwnd, UINT callbackMsg, HICON icon, const
      - 경로가 바뀔 때도 페이드아웃한다.
      - 같은 실패로 다시 시도할 때 남기는 기록을 줄인다.
    - 엔진·시뮬레이터 공통 `LagGuard`와 리샘플러 탭 수 (DSP-1, ENG-5, DSP-4):
-     - lag 상한은 `목표 버퍼 − 리샘플러 lookahead − 2ms`다. 상한을 넘거나, lag를 쓰는 동안 10초 안에 끊김이 두 번 나면 그 세션은 lag 0으로 돈다.
+     - 세션마다 처음 1초(첫 측정부터)는 lag를 재기만 하고 0을 쓴다. 범위 검사는 이때도 한다. 그동안의 끊김은 lag 탓이 아니므로 세지 않는다.
+     - lag 상한은 `목표 버퍼 − 2ms`다. 상한을 넘거나, 측정 기간이 지나 lag를 쓰는 동안 10초 안에 끊김이 두 번 나면 그 세션은 lag 0으로 돈다.
+     - 파이프라인 목표 채움은 `설정 목표 + 리샘플러 lookahead(taps/2)`다. 그래서 다음 render에 lookahead를 빼고도 설정 목표만큼 여유가 남는다.
+     - 까닭: 세션을 시작하자마자 lag를 쓰면 흐름이 버퍼를 lag만큼 덜 쌓은 채 시작하고, 곧이어 범위 밖 값을 보고 끄면 그만큼 모자라 끊겼다(타임스탬프가 10ms 이른 시뮬레이션에서 seed 10개 가운데 4개). 또 목표가 설정 목표뿐이면 실제 여유가 lookahead만큼 줄어, lookahead가 4ms인 8kHz 입력의 '짧게'에서 패킷이 둘씩 묶여 오면 끊겼다.
      - 리샘플러 탭 수는 세션마다 `64 × ceil(원본 레이트 / 대상 레이트 − 0.15)`, 최대 256이다.
    - 코어(`src/core`, `tests`):
      - 다운믹스 정규화와 피크 리미터 (DSP-2): Task 3 규칙 참고.

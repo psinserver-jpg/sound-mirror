@@ -788,11 +788,11 @@ HRESULT MirrorEngine::Run::openSession(IMMDeviceEnumerator* e, const RouteInfo& 
     }
     s.appliedVolume = volume_.load(std::memory_order_relaxed);
     s.pipeline.setVolume(s.appliedVolume);
-    // lag 상한은 버퍼 예산(목표 채움 - 리샘플러 lookahead - 2ms)이다. 넘거나 끊김이 되풀이되면 이번 세션은 lag 0.
+    // lag 상한은 목표 버퍼 - 2ms다 (파이프라인 목표 채움에는 리샘플러 lookahead가 따로 더해진다).
+    // 처음 1초는 재기만 하고 lag 0을 쓴다. 넘거나 끊김이 되풀이되면 이번 세션은 lag 0.
     LagGuardConfig lagCfg;
     lagCfg.srcRate = s.srcRate;
     lagCfg.bufferMs = targets.bufferMs;
-    lagCfg.resamplerTaps = taps;
     s.lagGuard.configure(lagCfg);
     const double wantFrames = std::floor(targets.renderMs * s.dstRate / 1000.0 + 0.5);
     s.renderTargetFrames =
@@ -983,7 +983,8 @@ HRESULT MirrorEngine::Run::processPeriod(Session& s) {
 
     // ---- 2) 캡처 지연: 원본이 이미 재생했지만 아직 패킷으로 오지 않은 양 (입력 프레임) ----
     //   lag = (now - 마지막 패킷 첫 프레임 시각) x srcRate / 10^7 - 그 패킷 프레임 수.
-    //   쓸지와 범위는 LagGuard가 정한다: 타임스탬프 오류, 범위 [-5ms, 버퍼 예산] 밖, 끊김 되풀이면 이번 세션은 0.
+    //   쓸지와 범위는 LagGuard가 정한다: 처음 1초(첫 측정부터)는 재기만 하고 0.
+    //   타임스탬프 오류, 범위 [-5ms, 목표 버퍼 - 2ms] 밖, 끊김 되풀이면 이번 세션은 0.
     const int64_t nowCounter = qpcCounter();
     const double nowSec = qpcSeconds(nowCounter - s.startCounter, s.qpcFreq);  // 세션 시작 기준 초
     if (timestampError) s.lagGuard.disableForTimestampError(nowSec);
@@ -1058,6 +1059,7 @@ HRESULT MirrorEngine::Run::processPeriod(Session& s) {
     s.lastPadding = padding;
     s.lastWritten = toWrite;
     // 모자람 누계를 알린다: lag를 쓰는 동안 10초 안에 두 번 늘면 lag가 치우친 것으로 보고 이번 세션은 lag 0
+    // (처음 측정 기간의 모자람은 lag를 쓰지 않았으므로 세지 않는다)
     s.lagGuard.noteUnderruns(s.pipeline.stats().underruns, nowSec);
 
     // ---- 5) 상태 ----
@@ -1148,7 +1150,13 @@ void MirrorEngine::Run::closeSession(const RouteDecision& d, Session& s, const S
                 s.lagRawMax * msPerFrame);
     }
     switch (s.lagGuard.offReason()) {
-        case LagOffReason::None: break;
+        case LagOffReason::None:
+            // 캡처 지연을 재기는 했지만 처음 측정 기간 안에 끝나 한 번도 쓰지 않은 세션
+            if (s.lagSamples > 0 && !s.lagGuard.applied()) {
+                logLine(L"엔진: 처음 측정 기간(%.1f초) 안에 세션이 끝나 캡처 지연을 쓰지 않았음",
+                        LagGuard::kProbationSec);
+            }
+            break;
         case LagOffReason::TimestampError:
             logLine(L"엔진: 캡처 타임스탬프 오류가 있어 세션 %.1f초부터 캡처 지연을 0으로 씀", s.lagGuard.offAtSec());
             break;

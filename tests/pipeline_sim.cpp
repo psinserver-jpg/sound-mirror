@@ -119,7 +119,7 @@ SimResult runSim(const SimSpec& spec) {
     // 캡처 지연 안전장치 (엔진과 같은 설정)
     const bool guardOn = spec.useCaptureLag && spec.useLagGuard;
     sm::LagGuard guard;
-    if (guardOn) guard.configure(sm::LagGuardConfig{inRate, spec.cfg.targetBufferMs, spec.cfg.resamplerTaps});
+    if (guardOn) guard.configure(sm::LagGuardConfig{inRate, spec.cfg.targetBufferMs});
 
     // 패킷은 burst개씩 묶음으로 온다. 묶음은 마지막 패킷의 끝 + U(0, jitter)에 도착한다
     uint64_t nextPacket = 0;  // 다음에 도착할 패킷 번호 (늘 묶음의 첫 패킷)
@@ -218,6 +218,7 @@ SimResult runSim(const SimSpec& spec) {
         result.lagOffReason = guard.offReason();
         result.lagOffAtSec = guard.offAtSec();
     }
+    result.lagApplied = guardOn ? guard.applied() : spec.useCaptureLag;
     if (minRawLag <= maxRawLag) {
         result.minRawLagMs = minRawLag * 1000.0 / inRate;
         result.maxRawLagMs = maxRawLag * 1000.0 / inRate;

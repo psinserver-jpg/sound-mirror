@@ -14,8 +14,8 @@
 // - 이벤트 처리: 도착한 패킷 push -> 굶었으면 noteDiscontinuity -> lag 계산 -> render
 //   -> (useLagGuard면) LagGuard::noteUnderruns
 // - lag는 엔진 식으로 잰다: raw = (t - 마지막 패킷 첫 프레임의 보고 시각) x inRate - 그 패킷 프레임 수.
-//   보고 시각은 start_i - lagBiasMs다. useLagGuard면 엔진처럼 LagGuard::accept(raw, t),
-//   아니면 max(0, raw)를 render에 넘긴다.
+//   보고 시각은 start_i - lagBiasMs다. useLagGuard면 엔진처럼 LagGuard::accept(raw, t)
+//   (처음 측정 기간 1초는 0), 아니면 max(0, raw)를 render에 넘긴다.
 // - 지터는 seed로 만든 결정적 의사난수다.
 #include <cstdint>
 #include <vector>
@@ -45,7 +45,7 @@ struct SimSpec {
     double lagBiasMs = 0;                     // 보고된 패킷 타임스탬프가 실제보다 이만큼 이르다 (측정 lag가 그만큼 크다)
     int burst = 1;                            // 패킷이 burst개씩 묶여, 묶음의 마지막 패킷이 도착할 때 한꺼번에 도착한다
     bool useLagGuard = false;                 // true면 엔진처럼 sm::LagGuard로 lag를 거른다
-                                              // ({inRate, cfg.targetBufferMs, cfg.resamplerTaps})
+                                              // ({inRate, cfg.targetBufferMs}, 처음 1초는 lag 0)
     std::vector<SimEvent> events;
     double toneHz = 1000;
     float toneAmp = 0.25f;
@@ -67,6 +67,9 @@ struct SimResult {
     bool lagOff = false;
     sm::LagOffReason lagOffReason = sm::LagOffReason::None;
     double lagOffAtSec = 0;
+    // lag를 쓴 적이 있는지: useLagGuard면 처음 측정 기간을 지나 쓰기 시작했는지(LagGuard::applied),
+    // 아니면 useCaptureLag (처음부터 쓴다)
+    bool lagApplied = false;
     // 엔진 식으로 잰 lag(자르기 전)의 범위 (ms, 시뮬레이션 전체, 진단용. 잰 적이 없으면 0)
     double minRawLagMs = 0, maxRawLagMs = 0;
 };

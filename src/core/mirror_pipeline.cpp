@@ -6,6 +6,10 @@
 //              원본 장치가 이미 재생했지만 아직 캡처 패킷으로 오지 않은 양
 // - total    = buffered + lag. 클럭 보정은 total로 한다 (패킷 주기 톱니가 없다)
 // - need     = 이번 render가 꺼낼 입력 프레임 수 (frames x nominalStep x (1 + adjust))
+// - 목표     = targetBufferMs + 리샘플러 lookahead(taps/2). pull 뒤 total을 목표에 맞추고, 다음 pull에는
+//              need + lookahead가 있어야 하므로 targetBufferMs가 그대로 패킷 지터를 견디는 여유가 된다.
+//              (targetBufferMs만 목표로 삼으면 여유가 targetBufferMs - lookahead뿐이다. 8kHz 입력은 64탭
+//               lookahead가 4ms라 '짧게'(15ms)에서 패킷이 묶여 오면 끊겼다)
 //
 // 클럭 보정 제어기는 pull 뒤의 total을 잰다 (5번). 그래서 흐름 시작·넘침·다시 맞추기도
 // "이번 render가 need만큼 꺼낸 뒤 total = 목표"가 되게 맞추고, 제어기 필터도 그 값으로 다시 맞춘다.
@@ -84,7 +88,7 @@ bool MirrorPipeline::configure(const PipelineConfig& cfg) {
     const double ratio = inRate / outRate;
     if (ratio > kMaxRateRatio || ratio < 1.0 / kMaxRateRatio) return false;
 
-    targetFrames_ = cfg.targetBufferMs * inRate / 1000.0;
+    const double baseTargetFrames = cfg.targetBufferMs * inRate / 1000.0;  // 설정 목표 (lookahead 제외)
     maxExtraFrames_ = cfg.maxExtraMs * inRate / 1000.0;
     tolFrames_ = kTolMs * inRate / 1000.0;
     maxLagFrames_ = static_cast<double>(cfg.maxPacketFrames);
@@ -95,23 +99,24 @@ bool MirrorPipeline::configure(const PipelineConfig& cfg) {
     limiterOn_ = static_cast<double>(mapper_.maxRowGain()) > 1.0 + kUnityGainSlack;
     limiterRelease_ = 1.0 - std::exp(-1.0 / (kLimiterReleaseSec * outRate));
 
-    // 리샘플러: 출력 채널 수, capacity = 목표 + 넘침 여유 + 패킷 하나 + taps
-    const double taps = static_cast<double>(std::max(cfg.resamplerTaps, 0));
-    const double capacity =
-        std::ceil(targetFrames_ + maxExtraFrames_) + static_cast<double>(cfg.maxPacketFrames) + taps;
-    if (!(capacity < kMaxCapacityFrames)) return false;
+    // 리샘플러: 출력 채널 수, capacity >= 목표 채움 + 넘침 여유 + 패킷 하나 + taps.
+    // 목표 채움의 lookahead(taps/2)는 리샘플러가 탭 수를 맞춘 뒤(짝수, 8..256)에 정해진다.
+    // 설정한 탭 수로 먼저 잡고, 리샘플러가 탭 수를 늘렸으면(0이나 홀수) 맞춘 탭 수로 한 번 더 잡는다.
     ResamplerConfig rc;
     rc.channels = cfg.output.channels;
     rc.inRate = inRate;
     rc.outRate = outRate;
-    rc.capacityFrames = static_cast<size_t>(capacity);
     rc.taps = cfg.resamplerTaps;
-    resampler_.configure(rc);
-    // 리샘플러가 capacity를 줄였거나(한계 초과) 설정을 받아들이지 않았으면 실패.
+    const int capacityTaps = std::max(cfg.resamplerTaps, 0);
+    if (!configureResampler(rc, baseTargetFrames, capacityTaps)) return false;
+    const int taps = 2 * resampler_.filterDelayFrames();
+    if (taps > capacityTaps && !configureResampler(rc, baseTargetFrames, taps)) return false;
     // 받아들였는지는 무음 한 프레임을 넣어 보고 확인한 뒤 되돌린다.
-    if (resampler_.capacityFrames() < rc.capacityFrames) return false;
     if (resampler_.pushSilence(1) != 1) return false;
     resampler_.reset();
+    // 목표 채움 = 설정 목표 + lookahead. pull 뒤 total을 여기에 맞추면 다음 pull(need + lookahead)에도
+    // 설정 목표만큼 여유가 남는다 (설정 목표만 맞추면 실제 여유는 설정 목표 - lookahead뿐이다)
+    targetFrames_ = baseTargetFrames + static_cast<double>(resampler_.filterDelayFrames());
 
     DriftConfig dc;
     dc.sampleRate = inRate;
@@ -306,6 +311,17 @@ PipelineStats MirrorPipeline::stats() const {
 double MirrorPipeline::bufferedMs() const {
     if (!configured_) return 0.0;
     return resampler_.bufferedFrames() * 1000.0 / static_cast<double>(cfg_.input.sampleRate);
+}
+
+bool MirrorPipeline::configureResampler(const ResamplerConfig& base, double baseTargetFrames, int taps) {
+    const double capacity = std::ceil(baseTargetFrames + static_cast<double>(taps / 2) + maxExtraFrames_) +
+                            static_cast<double>(cfg_.maxPacketFrames) + static_cast<double>(taps);
+    if (!(capacity < kMaxCapacityFrames)) return false;
+    ResamplerConfig rc = base;
+    rc.capacityFrames = static_cast<size_t>(capacity);
+    resampler_.configure(rc);
+    // 리샘플러가 capacity를 줄였으면(한계 초과) 실패
+    return resampler_.capacityFrames() >= rc.capacityFrames;
 }
 
 double MirrorPipeline::inputNeededFor(size_t frames) const {
