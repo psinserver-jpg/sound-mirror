@@ -5,10 +5,13 @@
 //   2. 세션: 원본 루프백 캡처 + 원본 무음 유지 렌더 + 대상 이벤트 방식 렌더를 열고, 렌더 이벤트마다
 //      캡처 비우기 -> 캡처 지연 계산 -> 무음 유지 채우기 -> 대상 쓰기 -> 상태 갱신을 한다.
 //   3. 세션이 오류로 끝나면 HRESULT에 따라 상태를 바꾸고 기다렸다가 다시 시도한다.
+//      같은 실패가 되풀이되면 기록을 줄인다 (logFailure, 조용한 재시도, closeSession, 형식 해석 실패).
 //
 // 오디오 루프(세션의 렌더 이벤트 처리) 안에서는 메모리 할당, 파일 쓰기(로그), 기다리는 잠금을 하지 않는다.
 // 루프 안에서 생긴 일(캡처 지연 끔, 무음 유지 실패)은 Session에 적어 두었다가 세션을 닫을 때 기록한다.
-// 예외: 장치 변경 알림(wake)을 받았을 때만 장치 목록을 다시 읽는다(드문 경로라 할당을 허용).
+// 예외: 장치 변경 알림(wake)을 받았을 때는 이 세션의 두 장치가 아직 활성인지와, 원본이 '기본 장치 따라가기'면
+// 지금 기본 출력 장치 ID를 읽는다(드문 경로라 기본 장치 ID 문자열의 할당을 허용). 장치 목록 전체는 읽지 않는다.
+// 경로가 바뀌었으면 세션을 끝내고, 바깥 루프가 장치 목록으로 다시 판단한다.
 #include "win/mirror_engine.h"
 
 #include <windows.h>
@@ -22,14 +25,17 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstdarg>
 #include <cstdint>
 #include <cwchar>
 #include <memory>
 #include <new>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "core/audio_format.h"
+#include "core/lag_guard.h"
 #include "core/latency.h"
 #include "core/mirror_pipeline.h"
 #include "core/route.h"
@@ -48,18 +54,15 @@ constexpr REFERENCE_TIME kLoopbackBufferHns = 10000000;  // 원본 루프백 캡
 constexpr REFERENCE_TIME kKeepAliveBufferHns = 1000000;  // 원본 무음 유지 렌더 버퍼 100ms
 constexpr double kMinRenderBufferMs = 40.0;              // 대상 렌더 버퍼 = max(2 x renderMs, 40ms)
 constexpr double kMaxExtraMs = 200.0;                    // 파이프라인: 목표보다 이만큼 더 쌓이면 넘침 처리
-constexpr int kResamplerTaps = 64;
 constexpr size_t kMaxPacketFrames = 48000;
 constexpr DWORD kRenderWaitMs = 2000;   // 이 시간 동안 렌더 이벤트가 없으면 TargetTimeout
 constexpr DWORD kRouteRetryMs = 1000;   // 경로가 안 될 때 다시 판단하는 간격
 constexpr DWORD kStopWaitMs = 5000;     // stop()이 스레드 종료를 기다리는 최대 시간
 constexpr DWORD kExceptionRetryMs = 2000;
-constexpr double kFadeOutPlayedMs = 30.0;      // 정지 신호 뒤 새로 쓴 소리를 장치가 이만큼 재생할 때까지 렌더 (램프 20ms + 여유)
-constexpr double kFadeOutLimitMs = 100.0;      // 페이드아웃 기본 한도. 정지 순간 이미 큐에 있던 양만큼 늘린다
+constexpr double kFadeOutPlayedMs = 30.0;      // 페이드아웃을 시작한 뒤 새로 쓴 소리를 장치가 이만큼 재생할 때까지 렌더 (램프 20ms + 여유)
+constexpr double kFadeOutLimitMs = 100.0;      // 페이드아웃 기본 한도. 시작 순간 이미 큐에 있던 양만큼 늘린다
 constexpr double kFadeOutLimitMaxMs = 300.0;   // 페이드아웃 절대 한도
 constexpr int kMaxPacketsPerPeriod = 256;      // 한 주기에 꺼낼 캡처 패킷 상한 (드라이버 이상 대비)
-constexpr double kLagMinSeconds = -0.005;      // 캡처 지연 허용 범위 [-5ms, 0.5초]
-constexpr double kLagMaxSeconds = 0.5;
 constexpr unsigned kFailLogEvery = 100;        // 같은 오류가 이어지면 이 횟수마다 한 번만 기록
 
 constexpr DWORD kFlagDiscontinuity = static_cast<DWORD>(AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY);
@@ -141,6 +144,36 @@ std::wstring waveFormatText(const WAVEFORMATEX* wf) {
     return s;
 }
 
+// 형식 해석 실패를 기록한다. 재시도마다 쌓이지 않게, 같은 설명이 이어지면 처음 한 번만 남긴다.
+// side는 L"원본" 또는 L"대상", lastLogged는 그쪽에서 마지막으로 기록한 설명 (해석에 성공하면 비운다).
+void logFormatFailureOnce(const wchar_t* side, const WAVEFORMATEX* wf, std::wstring& lastLogged) {
+    std::wstring text = waveFormatText(wf);
+    if (text == lastLogged) return;
+    logLine(L"엔진: %ls 장치의 소리 형식을 해석하지 못함 (%ls)", side, text.c_str());
+    lastLogged.swap(text);
+}
+
+// logLine과 같은 형식 규칙(wide 문자열은 %ls)으로 기록 한 줄의 본문을 만든다. 미뤄 둘 세션 열기 기록에 쓴다.
+// 버퍼를 키우는 방식은 log.cpp의 본문 만들기와 같다 (512 -> 4096 -> 32768 -> 262144).
+std::wstring vformatLine(const wchar_t* fmt, va_list args) {
+    size_t capacity = 512;
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        std::wstring text(capacity, L'\0');
+        va_list copy;
+        va_copy(copy, args);
+        const int n = std::vswprintf(text.data(), text.size(), fmt, copy);
+        va_end(copy);
+        // 잘리면 MSVC는 음수, 일부 구현은 필요한 길이를 돌려준다. 둘 다 버퍼를 키워 다시 시도한다.
+        if (n >= 0 && static_cast<size_t>(n) < text.size()) {
+            text.resize(static_cast<size_t>(n));
+            return text;
+        }
+        capacity *= 8;
+    }
+    // 끝까지 실패하면(형식 오류 등) 형식 문자열을 그대로 남긴다
+    return std::wstring(L"(형식 오류) ") + fmt;
+}
+
 const wchar_t* routeStatusName(RouteStatus st) {
     switch (st) {
         case RouteStatus::Ok: return L"Ok";
@@ -169,6 +202,12 @@ EngineCode codeForRoute(RouteStatus st) {
 bool isDeviceGone(HRESULT hr) {
     return hr == AUDCLNT_E_DEVICE_INVALIDATED || hr == AUDCLNT_E_RESOURCES_INVALIDATED ||
            hr == HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
+}
+
+// 장치가 지금 활성(DEVICE_STATE_ACTIVE)인지. GetState가 실패해도 활성이 아닌 것(바뀐 것)으로 본다.
+bool isDeviceActive(IMMDevice* d) {
+    DWORD state = 0;
+    return d != nullptr && SUCCEEDED(d->GetState(&state)) && state == DEVICE_STATE_ACTIVE;
 }
 
 // 대상 렌더 이벤트가 2초 동안 오지 않았을 때 세션을 끝내는 코드
@@ -220,7 +259,12 @@ using MixFormatPtr = std::unique_ptr<WAVEFORMATEX, CoTaskMemDeleter>;
 
 enum class WaitResult { Stop, Wake, Timeout };
 enum class SessionEnd { Stopped, RouteChanged, Failed };
-enum class LagOff { None, TimestampError, OutOfRange };
+// 장치 변경 알림(wake)을 받았을 때 세션 경로 확인 결과
+enum class WakeCheck {
+    Same,        // 그대로: 세션을 이어 간다
+    Changed,     // 원본이 비활성이 됐거나 기본 장치가 바뀌었다: 페이드아웃 후 끝낸다
+    TargetGone,  // 대상이 비활성이 됐다: 재생할 곳이 없으니 페이드아웃 없이 끝낸다
+};
 
 struct SessionOutcome {
     SessionEnd end;
@@ -278,17 +322,14 @@ struct Session {
     bool haveTimestamp = false;   // lastQpc가 유효한지
     UINT64 lastQpc = 0;           // 마지막 패킷 첫 프레임의 QPC (100ns 단위)
     UINT32 lastPacketFrames = 0;  // 마지막 패킷 프레임 수
-    bool lagEnabled = true;       // false면 이번 세션은 lag 0
-    LagOff lagOff = LagOff::None;
-    double lagOffValue = 0.0;     // 끈 순간의 lag (프레임)
-    double lagOffAtSec = 0.0;     // 끈 순간 (세션 시작 기준 초)
+    LagGuard lagGuard;            // lag를 쓸지와 상한을 정한다. 끄면 이번 세션은 lag 0 (시간은 세션 시작 기준 초)
     unsigned lagSamples = 0;      // 진단용: 계산한 lag(자르기 전 값)의 횟수와 범위 (프레임)
     double lagRawMin = 0.0;
     double lagRawMax = 0.0;
 
     // 대상 렌더
     bool firstRenderEvent = true;
-    bool fadingOut = false;       // 정지 페이드아웃 중이면 사용자 볼륨을 적용하지 않는다
+    bool fadingOut = false;       // 세션을 끝내는 페이드아웃 중이면 사용자 볼륨을 적용하지 않는다
     float appliedVolume = 1.0f;
     UINT32 lastPadding = 0;       // 마지막 주기에서 쓰기 전 padding
     UINT32 lastWritten = 0;       // 마지막 주기에서 쓴 프레임 수
@@ -300,15 +341,31 @@ struct Session {
     std::wstring targetName;
     std::wstring retiredMessage;  // 비어 있다. 지난 상태 문구와 바꿔치기하고, 세션이 끝날 때 풀린다
 
+    // 기록: 조용한 재시도면 열기 기록을 바로 쓰지 않고 여기 만들어 둔다
+    // (세션을 닫을 때나 열다가 실패했을 때 남기거나 버린다)
+    bool quietOpen = false;
+    std::vector<std::wstring> deferredLog;
+
     const wchar_t* failStep = L"";  // 실패한 단계 (문자열 리터럴)
 };
 
-// 이번 세션은 캡처 지연을 0으로 쓴다. 루프 안에서 부르므로 기록은 세션을 닫을 때 한다.
-void disableLag(Session& s, LagOff why, double lagFrames) {
-    s.lagEnabled = false;
-    s.lagOff = why;
-    s.lagOffValue = lagFrames;
-    s.lagOffAtSec = qpcSeconds(qpcCounter() - s.startCounter, s.qpcFreq);
+// 세션 열기 기록 한 줄 (형식은 logLine과 같다). 조용한 재시도면 Session에 만들어 두고, 아니면 바로 남긴다.
+// 세션을 열 때(오디오 루프 밖)만 부른다.
+void logSessionOpen(Session& s, const wchar_t* fmt, ...) {
+    va_list args;
+    va_start(args, fmt);
+    std::wstring line = vformatLine(fmt, args);
+    va_end(args);
+    if (s.quietOpen) {
+        s.deferredLog.push_back(std::move(line));
+    } else {
+        logLine(L"%ls", line.c_str());
+    }
+}
+
+// 미뤄 둔 세션 열기 기록을 남긴다. 머리 줄은 부르는 쪽이 먼저 남긴다 (오디오 루프 밖에서만 부른다).
+void writeDeferredLog(const Session& s) {
+    for (const std::wstring& line : s.deferredLog) logLine(L"%ls", line.c_str());
 }
 
 }  // namespace
@@ -374,6 +431,18 @@ struct MirrorEngine::Run {
     unsigned failRepeat_ = 0;
     bool routeLogged_ = false;      // 같은 대기 이유를 매번 기록하지 않으려고 기억한다
     RouteDecision lastRoute_;
+    // 재시도 루프의 세션 기록 줄이기 (quietRetry, runSession, closeSession). Running에 이른 세션이 끝나면 지운다.
+    bool prevAttemptFailedEarly_ = false;  // 직전 세션 시도가 Running에 이르지 못하고 오류로 끝났다
+    bool prevAttemptSessionFailed_ = false;  // 그중 연 뒤에 끝났다 (그 실패가 아래 sessionFail*에 있다)
+    std::wstring prevAttemptSourceId_;     // 직전 세션 시도의 원본·대상 ID
+    std::wstring prevAttemptTargetId_;
+    HRESULT sessionFailHr_ = S_OK;         // 연 뒤 Running에 이르지 못하고 오류로 끝난 마지막 세션의 실패
+    const wchar_t* sessionFailStep_ = nullptr;  // nullptr이면 기억한 실패가 없다
+    std::wstring sessionFailSourceId_;
+    std::wstring sessionFailTargetId_;
+    unsigned sessionFailRepeat_ = 0;       // 그 실패가 바로 이어서 되풀이된 횟수 (처음은 0)
+    std::wstring srcFormatFailLogged_;     // 마지막으로 기록한 형식 해석 실패 설명 (해석에 성공하면 비운다)
+    std::wstring dstFormatFailLogged_;
 
     EngineStatus snapshot() const;
     void setState(EngineState state, EngineCode code, HRESULT hr, std::wstring sourceName, std::wstring targetName);
@@ -389,10 +458,15 @@ struct MirrorEngine::Run {
     HRESULT openSession(IMMDeviceEnumerator* e, const RouteInfo& route, Session& s);
     void openKeepAlive(Session& s, const WAVEFORMATEX* mix);
     SessionOutcome pumpSession(IMMDeviceEnumerator* e, const RouteInfo& route, Session& s);
+    WakeCheck checkRouteOnWake(IMMDeviceEnumerator* e, const RouteDecision& d, const Session& s) const;
     HRESULT processPeriod(Session& s);
-    void fadeOutForStop(Session& s);
-    void closeSession(Session& s, const SessionOutcome& outcome);
+    void fadeOut(Session& s);
+    void closeSession(const RouteDecision& d, Session& s, const SessionOutcome& outcome);
 
+    bool quietRetry(const RouteDecision& d) const;
+    bool sameSessionFailure(const RouteDecision& d, const SessionOutcome& outcome) const;
+    bool sameAsLastFailure(HRESULT hr, const wchar_t* step) const;
+    bool failureWillBeLogged(HRESULT hr, const wchar_t* step) const;
     void logFailure(HRESULT hr, const wchar_t* step);
     void logRouteWaiting(const RouteDecision& d);
 };
@@ -470,7 +544,7 @@ bool MirrorEngine::Run::pollStop() {
     return stopRequested_;
 }
 
-// 장치 목록과 기본 장치로 경로를 정한다 (할당이 있으므로 오디오 루프의 정상 경로에서는 부르지 않는다)
+// 장치 목록과 기본 장치로 경로를 정한다. 장치 전체를 열거하고 이름도 읽으므로 세션 밖(바깥 루프)에서만 부른다.
 RouteInfo MirrorEngine::Run::decide(IMMDeviceEnumerator* e) const {
     const std::vector<RenderDeviceInfo> devices = listActiveRenderDevices(e);
     std::vector<std::wstring> ids;
@@ -568,11 +642,37 @@ void MirrorEngine::Run::serviceLoop() {
 SessionOutcome MirrorEngine::Run::runSession(IMMDeviceEnumerator* e, const RouteInfo& route) {
     if (pollStop()) return SessionOutcome{SessionEnd::Stopped, S_OK, L""};
     Session s;
+    s.quietOpen = quietRetry(route.decision);
     const HRESULT hrOpen = openSession(e, route, s);
-    if (FAILED(hrOpen)) return SessionOutcome{SessionEnd::Failed, hrOpen, s.failStep};
-    const SessionOutcome outcome = pumpSession(e, route, s);
-    closeSession(s, outcome);
+    SessionOutcome outcome{SessionEnd::Failed, hrOpen, s.failStep};
+    if (SUCCEEDED(hrOpen)) {
+        outcome = pumpSession(e, route, s);
+        closeSession(route.decision, s, outcome);
+    } else if (!s.deferredLog.empty() && failureWillBeLogged(hrOpen, s.failStep)) {
+        // 조용한 재시도가 열다가 실패했고, 이 실패는 처음이거나 kFailLogEvery번째라 바깥 루프의 logFailure가
+        // 오류 줄을 남긴다. 그 앞에 미뤄 둔 열기 기록도 남긴다 (처음 실패의 기록이 빠지지 않게).
+        logLine(L"엔진: 다시 시도하는 중이라 미뤄 둔 세션 열기 기록 (세션을 열다가 실패함)");
+        writeDeferredLog(s);
+    }
+    // 다음 시도가 조용한 재시도인지 정하려고 이번 시도를 기억한다 (열기 실패도 Running에 이르지 못한 실패다)
+    prevAttemptFailedEarly_ = outcome.end == SessionEnd::Failed && !s.runningPublished;
+    prevAttemptSessionFailed_ = prevAttemptFailedEarly_ && SUCCEEDED(hrOpen);
+    prevAttemptSourceId_ = route.decision.sourceId;
+    prevAttemptTargetId_ = route.decision.targetId;
     return outcome;
+}
+
+// 조용한 재시도: 직전 시도가 Running에 이르지 못하고 오류로 끝났고 이번 원본·대상 ID가 같으면, 이번 세션의
+// 열기 기록은 바로 쓰지 않고 Session에 만들어 둔다 (closeSession이나 runSession이 남기거나 버린다).
+// 단, 직전 시도가 연 뒤에 끝난 세션 실패였고 이번에도 같은 실패로 끝나면 kFailLogEvery번째가 되는 시도는
+// closeSession이 남기므로 평소처럼 바로 쓴다. (직전이 열기 실패면 반복 횟수가 늘지 않으므로 이 예외를 두지 않는다.
+// 그러지 않으면 횟수가 kFailLogEvery번째 바로 앞에 멈춘 채 열기 실패가 이어질 때 매번 바로 쓰게 된다.)
+bool MirrorEngine::Run::quietRetry(const RouteDecision& d) const {
+    if (!prevAttemptFailedEarly_) return false;
+    if (!equalsIgnoreCase(d.sourceId, prevAttemptSourceId_) || !equalsIgnoreCase(d.targetId, prevAttemptTargetId_)) {
+        return false;
+    }
+    return !(prevAttemptSessionFailed_ && (sessionFailRepeat_ + 1) % kFailLogEvery == 0);
 }
 
 // 세션을 연다: 원본 루프백 -> 원본 무음 유지 -> 대상 렌더 -> 파이프라인 -> 시작.
@@ -604,10 +704,11 @@ HRESULT MirrorEngine::Run::openSession(IMMDeviceEnumerator* e, const RouteInfo& 
         return hr;
     }
     if (!toStreamFormat(srcMix.get(), &s.srcFmt)) {
-        logLine(L"엔진: 원본 장치의 소리 형식을 해석하지 못함 (%ls)", waveFormatText(srcMix.get()).c_str());
+        logFormatFailureOnce(L"원본", srcMix.get(), srcFormatFailLogged_);
         s.failStep = L"원본 형식 해석";
         return AUDCLNT_E_UNSUPPORTED_FORMAT;
     }
+    srcFormatFailLogged_.clear();  // 같은 설명이 '이어질' 때만 줄인다
     const double srcPeriodMs = devicePeriodMs(s.srcClient.get());
     hr = s.srcClient->Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, kLoopbackBufferHns, 0,
                                  srcMix.get(), nullptr);
@@ -638,10 +739,11 @@ HRESULT MirrorEngine::Run::openSession(IMMDeviceEnumerator* e, const RouteInfo& 
         return hr;
     }
     if (!toStreamFormat(dstMix.get(), &s.dstFmt)) {
-        logLine(L"엔진: 대상 장치의 소리 형식을 해석하지 못함 (%ls)", waveFormatText(dstMix.get()).c_str());
+        logFormatFailureOnce(L"대상", dstMix.get(), dstFormatFailLogged_);
         s.failStep = L"대상 형식 해석";
         return AUDCLNT_E_UNSUPPORTED_FORMAT;
     }
+    dstFormatFailLogged_.clear();
     const double dstPeriodMs = devicePeriodMs(s.dstClient.get());
     const LatencyTargets targets = computeLatencyTargets(cfg_.latency, srcPeriodMs, dstPeriodMs);
     const double dstBufferMs = (std::max)(2.0 * targets.renderMs, kMinRenderBufferMs);
@@ -668,13 +770,17 @@ HRESULT MirrorEngine::Run::openSession(IMMDeviceEnumerator* e, const RouteInfo& 
         return hr;
     }
 
-    // ---- 4) 파이프라인 ----
+    // ---- 4) 파이프라인과 캡처 지연 안전장치 ----
+    s.srcRate = static_cast<double>(s.srcFmt.sampleRate);
+    s.dstRate = static_cast<double>(s.dstFmt.sampleRate);
+    // 리샘플러 탭 수는 표본율 비율에 맞춘다 (많이 내릴수록 늘려 통과대역과 앨리어싱 억제를 지킨다)
+    const int taps = resamplerTapsFor(s.srcRate, s.dstRate);
     PipelineConfig pc;
     pc.input = s.srcFmt;
     pc.output = s.dstFmt;
     pc.targetBufferMs = targets.bufferMs;
     pc.maxExtraMs = kMaxExtraMs;
-    pc.resamplerTaps = kResamplerTaps;
+    pc.resamplerTaps = taps;
     pc.maxPacketFrames = kMaxPacketFrames;
     if (!s.pipeline.configure(pc)) {
         s.failStep = L"파이프라인 설정";
@@ -682,8 +788,12 @@ HRESULT MirrorEngine::Run::openSession(IMMDeviceEnumerator* e, const RouteInfo& 
     }
     s.appliedVolume = volume_.load(std::memory_order_relaxed);
     s.pipeline.setVolume(s.appliedVolume);
-    s.srcRate = static_cast<double>(s.srcFmt.sampleRate);
-    s.dstRate = static_cast<double>(s.dstFmt.sampleRate);
+    // lag 상한은 버퍼 예산(목표 채움 - 리샘플러 lookahead - 2ms)이다. 넘거나 끊김이 되풀이되면 이번 세션은 lag 0.
+    LagGuardConfig lagCfg;
+    lagCfg.srcRate = s.srcRate;
+    lagCfg.bufferMs = targets.bufferMs;
+    lagCfg.resamplerTaps = taps;
+    s.lagGuard.configure(lagCfg);
     const double wantFrames = std::floor(targets.renderMs * s.dstRate / 1000.0 + 0.5);
     s.renderTargetFrames =
         static_cast<UINT32>((std::min)((std::max)(wantFrames, 1.0), static_cast<double>(s.dstBufFrames)));
@@ -702,17 +812,21 @@ HRESULT MirrorEngine::Run::openSession(IMMDeviceEnumerator* e, const RouteInfo& 
     }
 
     // ---- 이름과 기록: 스트림을 시작하기 전에 한다 (시작한 뒤 기록하느라 처음 무음을 다 써 버리지 않게) ----
+    // 조용한 재시도면 기록 줄은 Session에 만들어 두기만 한다 (logSessionOpen).
     s.sourceName = deviceFriendlyName(s.srcDev.get());
     if (s.sourceName.empty()) s.sourceName = route.sourceName;
     s.targetName = deviceFriendlyName(s.dstDev.get());
     if (s.targetName.empty()) s.targetName = route.targetName;
-    logLine(L"엔진: 세션 시작 - 원본 \"%ls\" [%ls], 대상 \"%ls\" [%ls]", s.sourceName.c_str(), d.sourceId.c_str(),
-            s.targetName.c_str(), d.targetId.c_str());
-    logLine(L"엔진: 원본 %ls, 주기 %.2f ms / 대상 %ls, 주기 %.2f ms", formatText(s.srcFmt).c_str(), srcPeriodMs,
-            formatText(s.dstFmt).c_str(), dstPeriodMs);
-    logLine(L"엔진: 목표 버퍼 %.1f ms, 렌더 목표 %.1f ms (%u프레임), 대상 버퍼 %u프레임 (요청 %.1f ms), 무음 유지 %ls",
-            targets.bufferMs, targets.renderMs, static_cast<unsigned>(s.renderTargetFrames),
-            static_cast<unsigned>(s.dstBufFrames), dstBufferMs, s.keepAlive ? L"켬" : L"끔");
+    logSessionOpen(s, L"엔진: 세션 시작 - 원본 \"%ls\" [%ls], 대상 \"%ls\" [%ls]", s.sourceName.c_str(),
+                   d.sourceId.c_str(), s.targetName.c_str(), d.targetId.c_str());
+    logSessionOpen(s, L"엔진: 원본 %ls, 주기 %.2f ms / 대상 %ls, 주기 %.2f ms", formatText(s.srcFmt).c_str(),
+                   srcPeriodMs, formatText(s.dstFmt).c_str(), dstPeriodMs);
+    logSessionOpen(s,
+                   L"엔진: 목표 버퍼 %.1f ms, 렌더 목표 %.1f ms (%u프레임), 대상 버퍼 %u프레임 (요청 %.1f ms), "
+                   L"무음 유지 %ls, 리샘플러 %d탭, 캡처 지연 상한 %.1f ms",
+                   targets.bufferMs, targets.renderMs, static_cast<unsigned>(s.renderTargetFrames),
+                   static_cast<unsigned>(s.dstBufFrames), dstBufferMs, s.keepAlive ? L"켬" : L"끔", taps,
+                   s.lagGuard.maxFrames() * 1000.0 / s.srcRate);
 
     // ---- 무음 유지 -> 캡처 -> 대상 순서로 시작 ----
     // 상태는 첫 렌더 주기를 마친 뒤 Running으로 바뀐다 (publishLevels). 이벤트가 오지 않는 장치라면
@@ -767,7 +881,8 @@ void MirrorEngine::Run::openKeepAlive(Session& s, const WAVEFORMATEX* mix) {
         }
     }
     if (FAILED(hr)) {
-        logLine(L"엔진: 원본 무음 유지 스트림을 열지 못해 이 단계 없이 진행 (%ls: %ls)", step, hrText(hr).c_str());
+        logSessionOpen(s, L"엔진: 원본 무음 유지 스트림을 열지 못해 이 단계 없이 진행 (%ls: %ls)", step,
+                       hrText(hr).c_str());
         s.keepRender.reset();
         s.keepClient.reset();
         s.keepBufFrames = 0;
@@ -777,29 +892,29 @@ void MirrorEngine::Run::openKeepAlive(Session& s, const WAVEFORMATEX* mix) {
     s.keepAlive = true;
 }
 
-// 오디오 루프: stop·wake·render 이벤트를 2초까지 기다리며 렌더 주기를 처리한다.
+// 오디오 루프: stop·render·wake 이벤트를 2초까지 기다리며 렌더 주기를 처리한다.
+// 여럿이 함께 켜져 있으면 WaitForMultipleObjects는 앞 번호를 돌려주므로 render를 wake보다 앞에 둔다. 자동 리셋은
+// 돌려받은 이벤트만 꺼지므로, 렌더 주기를 먼저 처리하고 켜진 채 남은 wake는 다음 대기에서 잡힌다.
 SessionOutcome MirrorEngine::Run::pumpSession(IMMDeviceEnumerator* e, const RouteInfo& route, Session& s) {
-    const HANDLE events[3] = {stopEvent_, wakeEvent_, renderEvent_};
+    const HANDLE events[3] = {stopEvent_, renderEvent_, wakeEvent_};
     for (;;) {
         const DWORD w = WaitForMultipleObjects(3, events, FALSE, kRenderWaitMs);
-        if (w == WAIT_OBJECT_0 + 2) {
+        if (w == WAIT_OBJECT_0 + 1) {
             const HRESULT hrPeriod = processPeriod(s);
             if (FAILED(hrPeriod)) return SessionOutcome{SessionEnd::Failed, hrPeriod, s.failStep};
             continue;
         }
         if (w == WAIT_OBJECT_0) {
             stopRequested_ = true;
-            fadeOutForStop(s);
+            fadeOut(s);
             return SessionOutcome{SessionEnd::Stopped, S_OK, L""};
         }
-        if (w == WAIT_OBJECT_0 + 1) {
-            // 장치 변경 알림: 경로를 다시 판단한다. 드문 경로라 여기서만 할당(장치 목록)을 허용한다.
-            const RouteInfo latest = decide(e);
-            const bool same = latest.decision.status == RouteStatus::Ok &&
-                              equalsIgnoreCase(latest.decision.sourceId, route.decision.sourceId) &&
-                              equalsIgnoreCase(latest.decision.targetId, route.decision.targetId);
-            if (!same) return SessionOutcome{SessionEnd::RouteChanged, S_OK, L""};
-            continue;
+        if (w == WAIT_OBJECT_0 + 2) {
+            // 장치 변경 알림: 이 세션의 장치만 확인한다. 바뀌었으면 세션을 끝내고 바깥 루프가 다시 판단한다.
+            const WakeCheck check = checkRouteOnWake(e, route.decision, s);
+            if (check == WakeCheck::Same) continue;
+            if (check == WakeCheck::Changed) fadeOut(s);  // 대상이 사라졌으면(TargetGone) 재생할 곳이 없어 건너뛴다
+            return SessionOutcome{SessionEnd::RouteChanged, S_OK, L""};
         }
         if (w == WAIT_TIMEOUT) {
             return SessionOutcome{SessionEnd::Failed, targetTimeoutHr(), L"대상 렌더 이벤트가 2초 동안 오지 않음"};
@@ -808,9 +923,21 @@ SessionOutcome MirrorEngine::Run::pumpSession(IMMDeviceEnumerator* e, const Rout
     }
 }
 
+// 장치 변경 알림(wake)을 받았을 때 이 세션의 경로가 그대로인지 본다. 장치 목록 전체는 읽지 않는다.
+//   - 세션이 가진 대상·원본 장치가 아직 활성인지 (GetState가 실패해도 바뀐 것으로 본다)
+//   - 원본이 '기본 장치 따라가기'면 지금 기본 출력 장치 ID가 이 세션의 원본 ID와 같은지
+// 바뀌었으면 세션을 닫은 뒤 바깥 루프가 decide()로 다시 판단하므로, 판정 규칙(같은 장치, 대상 없음 등)은 그대로다.
+WakeCheck MirrorEngine::Run::checkRouteOnWake(IMMDeviceEnumerator* e, const RouteDecision& d, const Session& s) const {
+    if (!isDeviceActive(s.dstDev.get())) return WakeCheck::TargetGone;
+    if (!isDeviceActive(s.srcDev.get())) return WakeCheck::Changed;
+    if (cfg_.followDefaultSource && !equalsIgnoreCase(defaultRenderDeviceId(e), d.sourceId)) return WakeCheck::Changed;
+    return WakeCheck::Same;
+}
+
 // 렌더 이벤트 한 번 처리. 할당·로그·기다리는 잠금 없음.
 HRESULT MirrorEngine::Run::processPeriod(Session& s) {
     // ---- 1) 캡처 비우기: GetNextPacketSize -> GetBuffer -> pushCapture -> ReleaseBuffer 반복 ----
+    bool timestampError = false;  // 이번 주기에 타임스탬프를 쓸 수 없는 패킷이 있었다
     UINT32 nextFrames = 0;
     HRESULT hr = s.capture->GetNextPacketSize(&nextFrames);
     if (FAILED(hr)) {
@@ -835,7 +962,7 @@ HRESULT MirrorEngine::Run::processPeriod(Session& s) {
             s.pipeline.pushCapture(data, frames, silent);
             s.firstPacket = false;
             if ((flags & kFlagTimestampError) != 0 || qpcPosition == 0) {
-                if (s.lagEnabled) disableLag(s, LagOff::TimestampError, 0.0);
+                timestampError = true;  // 아래 2)에서 LagGuard에 알린다
             } else {
                 s.haveTimestamp = true;
                 s.lastQpc = qpcPosition;
@@ -855,21 +982,21 @@ HRESULT MirrorEngine::Run::processPeriod(Session& s) {
     }
 
     // ---- 2) 캡처 지연: 원본이 이미 재생했지만 아직 패킷으로 오지 않은 양 (입력 프레임) ----
-    //   lag = (now - 마지막 패킷 첫 프레임 시각) x srcRate / 10^7 - 그 패킷 프레임 수. 음수는 0.
+    //   lag = (now - 마지막 패킷 첫 프레임 시각) x srcRate / 10^7 - 그 패킷 프레임 수.
+    //   쓸지와 범위는 LagGuard가 정한다: 타임스탬프 오류, 범위 [-5ms, 버퍼 예산] 밖, 끊김 되풀이면 이번 세션은 0.
+    const int64_t nowCounter = qpcCounter();
+    const double nowSec = qpcSeconds(nowCounter - s.startCounter, s.qpcFreq);  // 세션 시작 기준 초
+    if (timestampError) s.lagGuard.disableForTimestampError(nowSec);
     double lagFrames = 0.0;
-    if (s.lagEnabled && s.haveTimestamp) {
-        const int64_t nowHns = qpcToHns(qpcCounter(), s.qpcFreq);
+    if (s.lagGuard.enabled() && s.haveTimestamp) {
+        const int64_t nowHns = qpcToHns(nowCounter, s.qpcFreq);
         const double sinceFirstFrameHns = static_cast<double>(nowHns - static_cast<int64_t>(s.lastQpc));
         const double raw = sinceFirstFrameHns * s.srcRate / 1e7 - static_cast<double>(s.lastPacketFrames);
         // 진단용 범위 기록 (루프백 타임스탬프의 기준이 장치마다 맞는지 기록 파일로 확인하려는 것)
         if (s.lagSamples == 0 || raw < s.lagRawMin) s.lagRawMin = raw;
         if (s.lagSamples == 0 || raw > s.lagRawMax) s.lagRawMax = raw;
         ++s.lagSamples;
-        if (raw < kLagMinSeconds * s.srcRate || raw > kLagMaxSeconds * s.srcRate) {
-            disableLag(s, LagOff::OutOfRange, raw);
-        } else {
-            lagFrames = (std::max)(0.0, raw);
-        }
+        lagFrames = s.lagGuard.accept(raw, nowSec);
     }
 
     // ---- 3) 원본 무음 유지: 버퍼 빈 곳을 SILENT로 채운다 ----
@@ -930,16 +1057,19 @@ HRESULT MirrorEngine::Run::processPeriod(Session& s) {
     }
     s.lastPadding = padding;
     s.lastWritten = toWrite;
+    // 모자람 누계를 알린다: lag를 쓰는 동안 10초 안에 두 번 늘면 lag가 치우친 것으로 보고 이번 세션은 lag 0
+    s.lagGuard.noteUnderruns(s.pipeline.stats().underruns, nowSec);
 
     // ---- 5) 상태 ----
     publishLevels(s, padding + toWrite);
     return S_OK;
 }
 
-// stop 신호를 받았을 때: 볼륨을 0으로 내리고(20ms 램프), 정지 신호 뒤에 쓴 소리를 장치가 30ms 이상
-// 재생할 때까지 렌더를 이어 간 뒤 돌아온다. 정지 순간 큐에 있던 소리가 먼저 재생되므로, 쓴 양만 세면
-// 램프가 재생되기 전에 Stop해서 '퍽' 소리가 날 수 있다. 그래서 '쓴 양 - 쓰기 전 padding'(= 재생된 새 소리)을 본다.
-void MirrorEngine::Run::fadeOutForStop(Session& s) {
+// 세션을 끝내기 전 페이드아웃 (stop 신호를 받았을 때와, 경로가 바뀌어 끝낼 때. stopRequested_는 건드리지 않는다).
+// 볼륨을 0으로 내리고(20ms 램프), 시작한 뒤에 쓴 소리를 장치가 30ms 이상 재생할 때까지 렌더를 이어 간 뒤 돌아온다.
+// 시작 순간 큐에 있던 소리가 먼저 재생되므로, 쓴 양만 세면 램프가 재생되기 전에 Stop해서 '퍽' 소리가 날 수 있다.
+// 그래서 '쓴 양 - 쓰기 전 padding'(= 재생된 새 소리)을 본다. 렌더가 실패하면(장치가 빠짐 등) 바로 돌아온다.
+void MirrorEngine::Run::fadeOut(Session& s) {
     if (!s.pipeline.stats().flowing) return;  // 소리가 나가고 있지 않으면 큐에는 무음뿐이다
     s.fadingOut = true;
     s.pipeline.setVolume(0.0f);
@@ -963,10 +1093,43 @@ void MirrorEngine::Run::fadeOutForStop(Session& s) {
 }
 
 // 세션을 닫는다: 스트림을 먼저 멈추고, 끊김 누계를 더하고, 루프 안에서 미뤄 둔 일을 기록한다.
-void MirrorEngine::Run::closeSession(Session& s, const SessionOutcome& outcome) {
+// 기록 줄이기: Running에 이르지 못하고 직전과 같은 실패(HRESULT, 단계, 원본·대상 ID)로 끝났으면 이 세션의 기록
+// (미뤄 둔 열기 기록, 세션 끝, 캡처 지연, 무음 유지)을 남기지 않고, kFailLogEvery번마다 '같은 실패가 N번
+// 이어짐'과 함께 한 번 남긴다. 처음 실패와 다른 실패는 늘 남긴다. 열기 기록을 이미 바로 남긴 세션(조용한 재시도가
+// 아님)은 '세션 시작'만 남지 않게 끝도 늘 남긴다. Running에 이른 세션이 끝나면 반복 상태를 지운다.
+void MirrorEngine::Run::closeSession(const RouteDecision& d, Session& s, const SessionOutcome& outcome) {
     s.stopStreams();
     const PipelineStats st = s.pipeline.stats();
     glitchBase_ += st.underruns + st.overflows + st.discontinuities;
+    const double seconds = qpcSeconds(qpcCounter() - s.startCounter, s.qpcFreq);
+
+    unsigned repeats = 0;  // 0이 아니면 같은 실패가 이어진 횟수 (이번 포함)
+    if (s.runningPublished) {
+        sessionFailHr_ = S_OK;
+        sessionFailStep_ = nullptr;
+        sessionFailSourceId_.clear();
+        sessionFailTargetId_.clear();
+        sessionFailRepeat_ = 0;
+    } else if (outcome.end == SessionEnd::Failed) {
+        if (sameSessionFailure(d, outcome)) {
+            ++sessionFailRepeat_;
+            // 미뤄 둔 열기 기록은 Session과 함께 버린다
+            if (s.quietOpen && sessionFailRepeat_ % kFailLogEvery != 0) return;
+            repeats = sessionFailRepeat_ + 1;
+        } else {
+            sessionFailHr_ = outcome.hr;
+            sessionFailStep_ = outcome.step;
+            sessionFailSourceId_ = d.sourceId;
+            sessionFailTargetId_ = d.targetId;
+            sessionFailRepeat_ = 0;
+        }
+    }
+
+    // 조용한 재시도로 미뤄 둔 열기 기록을 먼저 남긴다. 기록 시각은 지금이므로 연 시점을 함께 적는다.
+    if (!s.deferredLog.empty()) {
+        logLine(L"엔진: 다시 시도하는 중이라 미뤄 둔 세션 열기 기록 (%.1f초 전에 엶)", seconds);
+        writeDeferredLog(s);
+    }
 
     const wchar_t* reason = L"오류";
     switch (outcome.end) {
@@ -974,28 +1137,56 @@ void MirrorEngine::Run::closeSession(Session& s, const SessionOutcome& outcome) 
         case SessionEnd::RouteChanged: reason = L"장치 경로 바뀜"; break;
         case SessionEnd::Failed: reason = L"오류"; break;
     }
-    logLine(L"엔진: 세션 끝 (%ls) - %.1f초, 모자람 %u회, 넘침 %u회, 불연속 %u회, 보정 %.1f ppm", reason,
-            qpcSeconds(qpcCounter() - s.startCounter, s.qpcFreq), static_cast<unsigned>(st.underruns),
-            static_cast<unsigned>(st.overflows), static_cast<unsigned>(st.discontinuities), st.driftPpm);
+    std::wstring repeatNote;
+    if (repeats > 0) repeatNote = L", 같은 실패가 " + std::to_wstring(repeats) + L"번 이어짐";
+    logLine(L"엔진: 세션 끝 (%ls) - %.1f초, 모자람 %u회, 넘침 %u회, 불연속 %u회, 보정 %.1f ppm%ls", reason, seconds,
+            static_cast<unsigned>(st.underruns), static_cast<unsigned>(st.overflows),
+            static_cast<unsigned>(st.discontinuities), st.driftPpm, repeatNote.c_str());
+    const double msPerFrame = 1000.0 / s.srcRate;
     if (s.lagSamples > 0) {
-        logLine(L"엔진: 캡처 지연 측정 %u회, 범위 %.2f ~ %.2f ms", s.lagSamples, s.lagRawMin * 1000.0 / s.srcRate,
-                s.lagRawMax * 1000.0 / s.srcRate);
+        logLine(L"엔진: 캡처 지연 측정 %u회, 범위 %.2f ~ %.2f ms", s.lagSamples, s.lagRawMin * msPerFrame,
+                s.lagRawMax * msPerFrame);
     }
-    if (s.lagOff == LagOff::TimestampError) {
-        logLine(L"엔진: 캡처 타임스탬프 오류가 있어 세션 %.1f초부터 캡처 지연을 0으로 씀", s.lagOffAtSec);
-    } else if (s.lagOff == LagOff::OutOfRange) {
-        logLine(L"엔진: 캡처 지연 %.1f ms가 허용 범위 밖이라 세션 %.1f초부터 캡처 지연을 0으로 씀",
-                s.lagOffValue * 1000.0 / s.srcRate, s.lagOffAtSec);
+    switch (s.lagGuard.offReason()) {
+        case LagOffReason::None: break;
+        case LagOffReason::TimestampError:
+            logLine(L"엔진: 캡처 타임스탬프 오류가 있어 세션 %.1f초부터 캡처 지연을 0으로 씀", s.lagGuard.offAtSec());
+            break;
+        case LagOffReason::OutOfRange:
+            logLine(L"엔진: 캡처 지연 %.1f ms가 허용 범위(%.1f ~ %.1f ms) 밖이라 세션 %.1f초부터 캡처 지연을 0으로 씀",
+                    s.lagGuard.offValueFrames() * msPerFrame, s.lagGuard.minFrames() * msPerFrame,
+                    s.lagGuard.maxFrames() * msPerFrame, s.lagGuard.offAtSec());
+            break;
+        case LagOffReason::Underruns:
+            logLine(L"엔진: 캡처 지연을 쓰는 동안 끊김이 되풀이돼 세션 %.1f초부터 캡처 지연을 0으로 씀 (그때 캡처 지연 %.1f ms)",
+                    s.lagGuard.offAtSec(), s.lagGuard.offValueFrames() * msPerFrame);
+            break;
     }
     if (FAILED(s.keepAliveHr)) {
         logLine(L"엔진: 원본 무음 유지 스트림이 실패해 이 세션에서는 껐음 (%ls)", hrText(s.keepAliveHr).c_str());
     }
 }
 
+// 연 뒤 Running에 이르지 못하고 끝난 직전 실패와 같은지 (HRESULT, 단계, 원본·대상 ID)
+bool MirrorEngine::Run::sameSessionFailure(const RouteDecision& d, const SessionOutcome& outcome) const {
+    return sessionFailStep_ != nullptr && outcome.step != nullptr && outcome.hr == sessionFailHr_ &&
+           std::wcscmp(outcome.step, sessionFailStep_) == 0 && equalsIgnoreCase(d.sourceId, sessionFailSourceId_) &&
+           equalsIgnoreCase(d.targetId, sessionFailTargetId_);
+}
+
+// logFailure가 기억한 직전 오류와 같은지 (HRESULT, 단계)
+bool MirrorEngine::Run::sameAsLastFailure(HRESULT hr, const wchar_t* step) const {
+    return hr == lastFailHr_ && lastFailStep_ != nullptr && std::wcscmp(step, lastFailStep_) == 0;
+}
+
+// 지금 logFailure를 부르면 이 오류를 기록할지 (처음 한 번과, 같은 오류가 이어지면 kFailLogEvery번마다)
+bool MirrorEngine::Run::failureWillBeLogged(HRESULT hr, const wchar_t* step) const {
+    return !sameAsLastFailure(hr, step) || (failRepeat_ + 1) % kFailLogEvery == 0;
+}
+
 // 같은 오류가 이어지면 처음 한 번과 kFailLogEvery번마다만 기록한다
 void MirrorEngine::Run::logFailure(HRESULT hr, const wchar_t* step) {
-    const bool same = hr == lastFailHr_ && lastFailStep_ != nullptr && std::wcscmp(step, lastFailStep_) == 0;
-    if (same) {
+    if (sameAsLastFailure(hr, step)) {
         ++failRepeat_;
         if (failRepeat_ % kFailLogEvery == 0) {
             logLine(L"엔진: 같은 오류가 %u번 이어짐 - %ls (%ls)", failRepeat_ + 1, step, hrText(hr).c_str());

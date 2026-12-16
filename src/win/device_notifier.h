@@ -1,5 +1,6 @@
 #pragma once
 // 장치 추가·제거·상태 변경·기본 장치 변경을 창에 알린다 (IMMNotificationClient 구현)
+// 출력 장치에 관한 알림만 보낸다: 입력(캡처) 장치의 추가·제거·상태 변경은 엔드포인트 ID 접두어로 거른다.
 // 콜백은 별도 스레드에서 오므로 PostMessageW만 하고, 콜백 안에서 열거자를 부르지 않는다.
 #include <windows.h>
 #include <mmdeviceapi.h>
