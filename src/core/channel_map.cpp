@@ -1,10 +1,13 @@
 // 입력 채널 -> 출력 채널 행렬 (다운믹스·업믹스, 플랫폼 독립)
-// 규칙은 docs/superpowers/plans/2026-12-16-sound-mirror.md Task 3을 따른다. 정규화는 하지 않고,
-// 1을 넘는 값은 출력 변환(fromFloat)이 자른다.
+// 규칙은 docs/superpowers/plans/2026-12-16-sound-mirror.md Task 3을 따른다.
+// 규칙대로 채운 뒤 출력 행마다 |이득| 합을 구해, 최댓값이 1 + 1e-6을 넘으면 행렬 전체에 -3dB를 곱한다
+// (5.1 -> 스테레오는 합 2.414, 7.1 -> 스테레오는 3.121이라 그대로 두면 큰 장면에서 출력 변환이
+//  하드 클리핑한다). 줄인 뒤에도 1을 넘는 피크는 파이프라인 리미터가 maxRowGain()을 보고 누른다.
 // 메모리 할당은 configure()에서만 한다. process()는 오디오 스레드에서 할당 없이 돈다.
 #include "core/channel_map.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 
 #include "core/audio_format.h"
@@ -13,10 +16,12 @@ namespace sm {
 
 namespace {
 
-// 한 채널을 두 곳에 나눌 때의 이득 (1/√2, -3dB)
+// 한 채널을 두 곳에 나눌 때의 이득 (1/√2, -3dB). 다운믹스 행렬 전체를 줄일 때도 쓴다
 constexpr float kMinus3dB = 0.70710678f;
 // 위쪽 가운데·뒤 가운데 채널을 FL·FR에 반씩 줄 때의 이득
 constexpr float kHalf = 0.5f;
+// 출력 행의 |이득| 합이 1보다 이만큼 넘어야 '더해진다'고 본다 (1/K 평균의 float 반올림은 넘지 않는다)
+constexpr double kUnitySlack = 1e-6;
 
 // 행 우선 행렬에서 (출력 outCh, 입력 inCh) 칸의 번호
 inline size_t cellIndex(size_t outCh, size_t inCh, size_t inCount) { return outCh * inCount + inCh; }
@@ -43,23 +48,14 @@ int findChannel(const std::vector<uint32_t>& positions, uint32_t bit) {
     return -1;
 }
 
-}  // namespace
-
-void ChannelMapper::configure(uint16_t inCount, uint32_t inMask, uint16_t outCount, uint32_t outMask) {
-    in_ = inCount;
-    out_ = outCount;
-    identity_ = false;
-    const size_t inN = inCount;
-    const size_t outN = outCount;
-    m_.assign(outN * inN, 0.0f);  // 출력 행렬은 0으로 시작
-
-    // mask가 0이면 채널 수의 기본 배치로 본다
-    const std::vector<uint32_t> inPos = channelPositions(inMask != 0u ? inMask : defaultChannelMask(inCount), inCount);
-    const std::vector<uint32_t> outPos =
-        channelPositions(outMask != 0u ? outMask : defaultChannelMask(outCount), outCount);
+// 계획서 Task 3 규칙대로 행렬 m(출력 x 입력, 행 우선, 0으로 시작)을 채운다. identity면 true.
+// 채널 수는 inPos·outPos의 길이다.
+bool fillByRules(std::vector<float>& m, const std::vector<uint32_t>& inPos, const std::vector<uint32_t>& outPos) {
+    const size_t inN = inPos.size();
+    const size_t outN = outPos.size();
 
     // (출력 outCh, 입력 inCh) 칸에 이득을 쓴다
-    const auto setGain = [this, inN](size_t outCh, size_t inCh, float g) { m_[cellIndex(outCh, inCh, inN)] = g; };
+    const auto setGain = [&m, inN](size_t outCh, size_t inCh, float g) { m[cellIndex(outCh, inCh, inN)] = g; };
     // 출력에 그 위치가 있는지
     const auto has = [&outPos](uint32_t bit) { return findChannel(outPos, bit) >= 0; };
     // 출력의 target 위치에 이득을 쓴다. 대상 채널이 출력에 없으면 그 항목은 버린다
@@ -72,11 +68,10 @@ void ChannelMapper::configure(uint16_t inCount, uint32_t inMask, uint16_t outCou
 
     // 1. 입출력 위치 순서가 완전히 같으면 identity (위치 없음 채널도 같은 자리에 있어야 한다)
     if (inN == outN && inPos == outPos) {
-        identity_ = true;
         for (size_t ch = 0; ch < inN; ++ch) setGain(ch, ch, 1.0f);
-        return;
+        return true;
     }
-    if (inN == 0u || outN == 0u) return;  // 섞을 것이 없다
+    if (inN == 0u || outN == 0u) return false;  // 섞을 것이 없다
 
     // 2. 입력이 1채널 (입력 위치는 보지 않는다)
     if (inN == 1u) {
@@ -88,7 +83,7 @@ void ChannelMapper::configure(uint16_t inCount, uint32_t inMask, uint16_t outCou
         } else {
             setGain(0, 0, 1.0f);
         }
-        return;
+        return false;
     }
 
     // 3. 출력이 1채널: LFE가 아닌 입력 K개(위치 없음 채널 포함)를 각각 1/K로 섞는다
@@ -97,12 +92,12 @@ void ChannelMapper::configure(uint16_t inCount, uint32_t inMask, uint16_t outCou
         for (const uint32_t p : inPos) {
             if (p != kSpeakerLFE) ++k;
         }
-        if (k == 0u) return;
+        if (k == 0u) return false;
         const float g = 1.0f / static_cast<float>(k);
         for (size_t ch = 0; ch < inN; ++ch) {
             if (inPos[ch] != kSpeakerLFE) setGain(0, ch, g);
         }
-        return;
+        return false;
     }
 
     // 4. 입력 채널마다 위치에 따라 보낼 곳을 정한다
@@ -197,6 +192,43 @@ void ChannelMapper::configure(uint16_t inCount, uint32_t inMask, uint16_t outCou
                 break;
         }
     }
+    return false;
+}
+
+// 출력 행마다 |이득| 합을 구해 가장 큰 값을 돌려준다 (행이나 열이 없으면 0)
+double maxRowSum(const std::vector<float>& m, size_t outN, size_t inN) {
+    double best = 0.0;
+    for (size_t o = 0; o < outN; ++o) {
+        double sum = 0.0;
+        for (size_t i = 0; i < inN; ++i) sum += std::fabs(static_cast<double>(m[cellIndex(o, i, inN)]));
+        best = std::max(best, sum);
+    }
+    return best;
+}
+
+}  // namespace
+
+void ChannelMapper::configure(uint16_t inCount, uint32_t inMask, uint16_t outCount, uint32_t outMask) {
+    in_ = inCount;
+    out_ = outCount;
+    const size_t inN = inCount;
+    const size_t outN = outCount;
+    m_.assign(outN * inN, 0.0f);  // 출력 행렬은 0으로 시작
+
+    // mask가 0이면 채널 수의 기본 배치로 본다
+    const std::vector<uint32_t> inPos = channelPositions(inMask != 0u ? inMask : defaultChannelMask(inCount), inCount);
+    const std::vector<uint32_t> outPos =
+        channelPositions(outMask != 0u ? outMask : defaultChannelMask(outCount), outCount);
+    identity_ = fillByRules(m_, inPos, outPos);
+
+    // 다운믹스로 한 출력에 여러 채널이 더해져 |이득| 합이 1을 넘으면 행렬 전체를 -3dB 줄인다.
+    // identity·업믹스(합 1)와 모노로 평균(1/K씩, 합 1)은 그대로 둔다
+    double rowGain = maxRowSum(m_, outN, inN);
+    if (rowGain > 1.0 + kUnitySlack) {
+        for (float& g : m_) g *= kMinus3dB;
+        rowGain = maxRowSum(m_, outN, inN);
+    }
+    maxRowGain_ = static_cast<float>(rowGain);
 }
 
 float ChannelMapper::gain(uint16_t outCh, uint16_t inCh) const {

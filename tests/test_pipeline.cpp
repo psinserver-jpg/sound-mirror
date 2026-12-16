@@ -1,6 +1,7 @@
 // 미러 파이프라인(MirrorPipeline) 테스트 (계획서 Task 6)
 // - 앞쪽: 시뮬레이터 없이 push·render를 직접 번갈아 부르는 단위 테스트
 // - 뒤쪽: pipeline_sim의 장시간 시뮬레이션 (두 장치 클럭 차이, 무음, 패킷 끊김, 멈춤)
+// - 끝: 엔진과 같은 설정(지연 모드별 목표, 세션별 탭 수, LagGuard)의 시뮬레이션 (리뷰 DSP-3)
 // 사인 신호의 주파수·SNR은 test_signal.h의 fitSine으로 잰다.
 // 시뮬레이션 테스트는 진단용으로 측정값 한 줄(info)을 출력한다 (ASCII만).
 #include <algorithm>
@@ -13,6 +14,8 @@
 #include <vector>
 
 #include "core/audio_format.h"
+#include "core/lag_guard.h"
+#include "core/latency.h"
 #include "core/mirror_pipeline.h"
 #include "pipeline_sim.h"
 #include "test_framework.h"
@@ -63,6 +66,9 @@ public:
         frame_ += frames;
         return buf_;
     }
+
+    // 다음 프레임부터 진폭을 바꾼다 (위상은 이어진다)
+    void setAmp(float amp) { amp_ = amp; }
 
 private:
     double cyclesPerFrame_;
@@ -126,6 +132,86 @@ void startFlowing(MirrorPipeline& p, ToneFeeder& tone, std::vector<float>& out) 
         p.pushCapture(tone.next(480).data(), 480, false);
         p.render(out.data(), 480);
     }
+}
+
+// 48kHz Float32 입력 -> 48kHz Float32 출력 파이프라인에 tone(입력 채널 수와 같아야 한다)을
+// 10ms(480프레임)씩 blocks번 push·render하고, 출력을 rec 뒤에 붙인다 (priming 중 무음 포함)
+void pumpBlocks(MirrorPipeline& p, ToneFeeder& tone, size_t blocks, std::vector<float>& rec) {
+    const size_t outCh = p.config().output.channels;
+    std::vector<float> out(480 * outCh);
+    for (size_t i = 0; i < blocks; ++i) {
+        p.pushCapture(tone.next(480).data(), 480, false);
+        p.render(out.data(), 480);
+        rec.insert(rec.end(), out.begin(), out.end());
+    }
+}
+
+// 1kHz @48kHz 사인의 진폭: [from, from + 480) 프레임(정확히 10주기)의 RMS x sqrt2
+double toneAmpAt(const std::vector<float>& rec, size_t channels, size_t from) {
+    if ((from + 480) * channels > rec.size()) return -1.0;
+    return rms(rec.data() + from * channels, 480, static_cast<uint16_t>(channels), 0) * std::sqrt(2.0);
+}
+
+// 7.1 -> 스테레오 다운믹스에서 한 출력에 더해지는 이득 합 (-3dB를 곱한 뒤): (1 + 3 x 0.7071) x 0.7071 = 2.207
+constexpr double kH = 0.70710678;
+constexpr double kRowGain71 = (1.0 + 3.0 * kH) * kH;
+constexpr double kLimitCeiling = 0.98;     // 파이프라인 리미터 상한
+constexpr double kLimitReleaseSec = 0.080;  // 리미터 이득이 1로 돌아오는 시간 상수
+
+// 7.1(0x63F) Float32 48kHz -> 스테레오 Float32 48kHz, 목표 20ms
+PipelineConfig downmix71Config() {
+    PipelineConfig cfg = stereoConfig();
+    cfg.input = StreamFormat{48000, 8, 0x63F, SampleType::Float32};
+    return cfg;
+}
+
+// 엔진과 같은 설정의 시뮬레이션 길이
+constexpr double kEngineLikeSeconds = 120.0;
+
+// 엔진과 같은 설정의 시뮬레이션 (원본·대상 주기 10ms, 출력 48kHz Float32 스테레오):
+// 지연 모드별 목표(computeLatencyTargets), 대상 렌더 버퍼 max(2 x renderMs, 40ms), 넘침 여유 200ms,
+// 세션별 리샘플러 탭 수(resamplerTapsFor), 한 번에 처리하는 최대 패킷 48000프레임,
+// 클럭 차이 원본 +60ppm·대상 -40ppm, 캡처 지연 안전장치(LagGuard). 통계는 5초부터
+SimSpec engineLikeSim(sm::LatencyMode mode, const StreamFormat& input, double seconds) {
+    const sm::LatencyTargets targets = sm::computeLatencyTargets(mode, 10.0, 10.0);
+    SimSpec s;
+    s.cfg.input = input;
+    s.cfg.output = StreamFormat{48000, 2, 0x3, SampleType::Float32};
+    s.cfg.targetBufferMs = targets.bufferMs;
+    s.cfg.maxExtraMs = 200.0;
+    s.cfg.resamplerTaps = sm::resamplerTapsFor(static_cast<double>(input.sampleRate), 48000.0);
+    s.cfg.maxPacketFrames = 48000;
+    s.renderTargetMs = targets.renderMs;
+    s.renderBufferMs = std::max(2.0 * targets.renderMs, 40.0);
+    s.srcPpm = 60.0;
+    s.dstPpm = -40.0;
+    s.useLagGuard = true;
+    s.seconds = seconds;
+    s.statsFromSec = 5.0;
+    return s;
+}
+
+// lag 상태 한 낱말 (ASCII)
+const char* lagStateText(const SimResult& r) {
+    if (!r.lagOff) return "on";
+    if (r.lagOffReason == sm::LagOffReason::OutOfRange) return "off-range";
+    if (r.lagOffReason == sm::LagOffReason::Underruns) return "off-underruns";
+    return "off-other";
+}
+
+// 엔진과 같은 설정의 시뮬레이션 진단 한 줄
+void printEngineSim(const std::string& name, const SimResult& r) {
+    std::ostringstream os;
+    os.setf(std::ios::fixed);
+    os.precision(2);
+    os << "    info engine_like " << name << ": fill " << r.minBufferedMs << ".." << r.maxBufferedMs << " ms, under "
+       << r.underruns << ", starved " << r.deviceStarved << ", lag " << lagStateText(r);
+    if (r.lagOff) os << " at " << r.lagOffAtSec << " s";
+    os << ", raw lag " << r.minRawLagMs << ".." << r.maxRawLagMs << " ms | final: under " << r.finalStats.underruns
+       << ", over " << r.finalStats.overflows << ", buffered " << r.finalStats.bufferedMs << " ms, drift "
+       << r.finalStats.driftPpm << " ppm";
+    std::printf("%s\n", os.str().c_str());
+    std::fflush(stdout);
 }
 
 }  // namespace
@@ -434,6 +520,129 @@ SM_TEST(pipeline_44k_int16_stereo_to_48k_float_71) {
     std::printf("%s\n", os.str().c_str());
 }
 
+SM_TEST(pipeline_downmix_71_to_stereo_limits_peaks) {
+    // 7.1 -> 스테레오 다운믹스는 -3dB로 줄여도 한 출력에 2.207배가 더해진다. 8채널 모두에 같은
+    // -6dBFS(0.5) 사인을 넣으면 1.10이 되어, 리미터가 없으면 출력 변환(fromFloat)이 1에서 하드 클리핑한다.
+    // 출력 표본은 처음부터 끝까지 모두 리미터 상한(0.98) 안에 있어야 하고, 소리는 나야 한다.
+    MirrorPipeline p;
+    CHECK(p.configure(downmix71Config()));
+    ToneFeeder tone(1000.0, kRate, 8, 0.5f);
+    std::vector<float> rec;
+    pumpBlocks(p, tone, 200, rec);  // 2초
+    CHECK_EQ(p.stats().underruns, uint64_t{0});
+    CHECK(p.stats().flowing);
+    CHECK(peakAbs(rec.data(), rec.size(), 1, 0) <= kLimitCeiling + 1e-6);
+
+    // 마지막 1초: 피크는 상한까지 눌리고(무음이 아님), 이득이 천천히 돌아와 찌그러짐이 적다
+    // (하드 클리핑이면 SNR이 약 26dB)
+    const size_t frames = rec.size() / 2;
+    CHECK(frames > 48000);
+    if (frames <= 48000) return;
+    const float* tail = rec.data() + (frames - 48000) * 2;
+    for (uint16_t ch = 0; ch < 2; ++ch) {
+        CHECK_BETWEEN(peakAbs(tail, 48000, 2, ch), kLimitCeiling - 0.01, kLimitCeiling + 1e-6);
+        const SineFit fit = fitSine(tail, 48000, 2, ch, 1000.0, kRate);
+        CHECK_BETWEEN(fit.amplitude, kLimitCeiling - 0.01, kLimitCeiling + 1e-3);
+        CHECK(fit.snrDb >= 50.0);
+        std::ostringstream os;
+        os.precision(6);
+        os << "    info downmix71_limit ch" << ch << ": amp " << fit.amplitude << ", snr " << fit.snrDb << " dB";
+        std::printf("%s\n", os.str().c_str());
+    }
+}
+
+SM_TEST(pipeline_without_downmix_keeps_peaks) {
+    // 다운믹스가 아니면(identity, 모노 -> 스테레오, 스테레오 -> 7.1 업믹스) 리미터를 걸지 않는다.
+    // 0.95 사인은 크기 그대로(±0.5%)이고, 0.995 사인도 리미터 상한 0.98로 눌리지 않는다.
+    struct Route {
+        uint16_t inCh;
+        uint32_t inMask;
+        uint16_t outCh;
+        uint32_t outMask;
+    };
+    const Route routes[3] = {{2, 0x3u, 2, 0x3u}, {1, 0u, 2, 0x3u}, {2, 0x3u, 8, 0x63Fu}};
+    const float amps[2] = {0.95f, 0.995f};
+    for (const Route& r : routes) {
+        for (const float amp : amps) {
+            PipelineConfig cfg = stereoConfig();
+            cfg.input = StreamFormat{48000, r.inCh, r.inMask, SampleType::Float32};
+            cfg.output = StreamFormat{48000, r.outCh, r.outMask, SampleType::Float32};
+            MirrorPipeline p;
+            CHECK(p.configure(cfg));
+            ToneFeeder tone(1000.0, kRate, r.inCh, amp);
+            std::vector<float> rec;
+            pumpBlocks(p, tone, 200, rec);
+            CHECK_EQ(p.stats().underruns, uint64_t{0});
+            const size_t frames = rec.size() / r.outCh;
+            CHECK(frames > 48000);
+            if (frames <= 48000) continue;
+            const float* tail = rec.data() + (frames - 48000) * r.outCh;
+            const double a = static_cast<double>(amp);
+            // FL: 입력 그대로
+            const SineFit fit = fitSine(tail, 48000, r.outCh, 0, 1000.0, kRate);
+            CHECK_BETWEEN(fit.amplitude, a * 0.995, a * 1.005);
+            CHECK_BETWEEN(peakAbs(tail, 48000, r.outCh, 0), a * 0.995, a * 1.005);
+            CHECK(fit.snrDb >= 75.0);
+        }
+    }
+}
+
+SM_TEST(pipeline_downmix_limiter_releases_in_80ms) {
+    // 7.1 -> 스테레오. 큰 소리(0.5, 출력 피크 1.10)에서 리미터 이득은 g0 = 0.98 / 1.10 = 0.888까지 내려간다.
+    // 작은 소리(0.1, 출력 피크 0.22)로 바뀌면 g는 시간 상수 80ms로 1까지 돌아온다:
+    // g(t) = 1 - (1 - g0) x exp(-t / 80ms). 진폭은 10ms(10주기) 창의 RMS로 잰다.
+    MirrorPipeline p;
+    CHECK(p.configure(downmix71Config()));
+    ToneFeeder tone(1000.0, kRate, 8, 0.5f);
+    std::vector<float> rec;
+    pumpBlocks(p, tone, 50, rec);  // 큰 소리 0.5초
+    tone.setAmp(0.1f);
+    pumpBlocks(p, tone, 60, rec);  // 작은 소리 0.6초
+    CHECK_EQ(p.stats().underruns, uint64_t{0});
+
+    // 큰 소리가 끝난 곳 = 0번 채널에서 |x| > 0.5인 마지막 프레임 (작은 소리의 피크는 0.22)
+    const size_t frames = rec.size() / 2;
+    size_t last = 0;
+    for (size_t n = 0; n < frames; ++n) {
+        if (std::fabs(rec[n * 2]) > 0.5f) last = n;
+    }
+    CHECK(last > 24000);
+    const double quiet = 0.1 * kRowGain71;                 // 작은 소리의 리미터 없는 진폭 (0.2207)
+    const double g0 = kLimitCeiling / (0.5 * kRowGain71);  // 0.888
+    // [from, from + 10ms) 창의 평균 이득 예상값
+    const auto expectGain = [g0](double fromSec) {
+        double sum = 0.0;
+        for (int k = 0; k < 480; ++k) {
+            const double t = fromSec + static_cast<double>(k) / kRate;
+            sum += 1.0 - (1.0 - g0) * std::exp(-t / kLimitReleaseSec);
+        }
+        return sum / 480.0;
+    };
+    const double at5 = toneAmpAt(rec, 2, last + 240) / quiet;     // 5~15ms
+    const double at75 = toneAmpAt(rec, 2, last + 3600) / quiet;   // 75~85ms
+    const double at400 = toneAmpAt(rec, 2, last + 19200) / quiet;  // 400~410ms
+    CHECK_NEAR(at5, expectGain(0.005), 0.005);    // 아직 눌려 있다 (약 0.90)
+    CHECK_NEAR(at75, expectGain(0.075), 0.005);   // 약 0.959 (40ms면 0.985, 160ms면 0.93)
+    CHECK_NEAR(at400, 1.0, 0.002);                // 다 돌아왔다
+    std::ostringstream os;
+    os.precision(5);
+    os << "    info limiter_release: gain at 5ms " << at5 << " (expect " << expectGain(0.005) << "), 75ms " << at75
+       << " (expect " << expectGain(0.075) << "), 400ms " << at400;
+    std::printf("%s\n", os.str().c_str());
+
+    // reset 뒤에는 이득 1에서 시작한다. priming 동안에는 리미터가 돌지 않으므로 reset이 되돌려야 한다
+    tone.setAmp(0.5f);
+    pumpBlocks(p, tone, 20, rec);  // 다시 눌러 둔다
+    p.reset();
+    tone.setAmp(0.1f);
+    std::vector<float> after;
+    pumpBlocks(p, tone, 20, after);
+    size_t first = 0;  // 흐름이 다시 시작된 첫 소리 (5ms 페이드인의 시작)
+    while (first < after.size() / 2 && after[first * 2] == 0.0f) ++first;
+    CHECK(first < 4800);
+    CHECK_NEAR(toneAmpAt(after, 2, first + 300) / quiet, 1.0, 0.005);  // 페이드인 뒤 10ms
+}
+
 // ---------------------------------------------------------------------------
 // 장시간 시뮬레이션 (pipeline_sim)
 // ---------------------------------------------------------------------------
@@ -582,4 +791,93 @@ SM_TEST(pipeline_reports_latency) {
     CHECK(r.finalStats.flowing);
     CHECK_NEAR(r.finalStats.bufferedMs, kTargetMs, 5.0);
     CHECK_NEAR(r.finalStats.driftPpm, 80.0, 20.0);
+}
+
+// ---------------------------------------------------------------------------
+// 엔진과 같은 설정의 시뮬레이션 (리뷰 DSP-3, DSP-1의 회귀 테스트)
+// lag는 엔진 식((지금 - 마지막 패킷 첫 프레임의 보고 시각) x inRate - 그 패킷 프레임 수)으로 재고
+// 엔진처럼 LagGuard를 거친다. 위의 긴 시뮬레이션(taps 16, 이상적인 lag, '보통'만)이 못 잡는
+// lag 치우침·묶음 도착을 본다.
+// ---------------------------------------------------------------------------
+
+SM_TEST(pipeline_engine_like_no_underruns) {
+    // 지연 모드 3가지 x 형식 2가지 x 조건 3가지. 조건:
+    //   jitter2 - 패킷 도착·렌더 이벤트 지터 2ms
+    //   bias10  - 보고된 패킷 타임스탬프가 실제보다 10ms 이르다 (측정 lag가 10ms 크다), 지터 1ms
+    //   burst2  - 패킷이 두 개씩 묶여 한꺼번에 온다, 지터 1ms
+    // 기본 seed 하나만 본다. 알려진 한계: low/8k1/burst2는 seed 5~10에서 8~9초 무렵 모자람이 1번 난다
+    // (lag를 0으로 고정해도 같다. LagGuard 문제가 아니다). 렌더 이벤트와 묶음 도착이 지터 안에서 겹치는 동안
+    // (두 클럭 차이 100ppm이면 100초마다 약 10초) 채움이 4~5ms까지 내려가는데, 8kHz 입력은 리샘플러
+    // lookahead(64탭 / 2 = 32프레임)가 4ms라 여유가 없다. 48kHz 입력은 lookahead가 0.67ms라 끊기지 않는다.
+    struct Mode {
+        const char* name;
+        sm::LatencyMode mode;
+    };
+    struct Input {
+        const char* name;
+        StreamFormat format;
+    };
+    struct Condition {
+        const char* name;
+        double jitterMs;
+        double biasMs;
+        int burst;
+    };
+    const Mode modes[3] = {
+        {"low", sm::LatencyMode::Low}, {"normal", sm::LatencyMode::Normal}, {"stable", sm::LatencyMode::Stable}};
+    const Input inputs[2] = {{"48k2", StreamFormat{48000, 2, 0x3, SampleType::Float32}},
+                             {"8k1", StreamFormat{8000, 1, 0, SampleType::Float32}}};
+    const Condition conditions[3] = {{"jitter2", 2.0, 0.0, 1}, {"bias10", 1.0, 10.0, 1}, {"burst2", 1.0, 0.0, 2}};
+    for (const Mode& m : modes) {
+        for (const Input& in : inputs) {
+            for (const Condition& c : conditions) {
+                SimSpec s = engineLikeSim(m.mode, in.format, kEngineLikeSeconds);
+                s.jitterMs = c.jitterMs;
+                s.lagBiasMs = c.biasMs;
+                s.burst = c.burst;
+                const SimResult r = runSim(s);
+                const std::string name = std::string(m.name) + "/" + in.name + "/" + c.name;
+                printEngineSim(name, r);
+                if (r.underruns != 0u || r.deviceStarved != 0u || !r.finalStats.flowing) {
+                    ::sm_test::reportFailure(__FILE__, __LINE__,
+                                             "engine_like " + name + ": underruns " + std::to_string(r.underruns) +
+                                                 ", deviceStarved " + std::to_string(r.deviceStarved) +
+                                                 ", flowing " + (r.finalStats.flowing ? "1" : "0") +
+                                                 " (expected 0, 0, 1)");
+                }
+            }
+        }
+    }
+}
+
+SM_TEST(pipeline_biased_lag_underruns_without_guard) {
+    // 안전장치가 필요한 이유: 보고된 타임스탬프가 10ms 이르면 lag를 10ms 크게 재고, 파이프라인은
+    // total = buffered + lag를 목표에 맞추느라 실제 버퍼를 그만큼 덜 쌓아 끊긴다 (보통, 48kHz).
+    // 같은 조건에서 안전장치를 켜면 끊김이 없다 (pipeline_engine_like_no_underruns의 normal/48k2/bias10).
+    SimSpec s = engineLikeSim(sm::LatencyMode::Normal, StreamFormat{48000, 2, 0x3, SampleType::Float32},
+                              kEngineLikeSeconds);
+    s.jitterMs = 1.0;
+    s.lagBiasMs = 10.0;
+    s.useLagGuard = false;
+    const SimResult r = runSim(s);
+    printEngineSim("normal/48k2/bias10/no-guard", r);
+    CHECK(r.underruns > 0u);
+    CHECK(!r.lagOff);  // 안전장치를 쓰지 않으면 lag는 끄지 않는다
+}
+
+SM_TEST(pipeline_lag_guard_after_packet_gap) {
+    // 패킷이 5초 동안 오지 않으면 lag가 상한을 넘어 안전장치가 그 세션의 lag를 끈다.
+    // 다시 들어온 뒤에는 lag 0으로 흐르고, 공백 때문에 생긴 모자람(1번) 말고는 끊기지 않아야 한다.
+    SimSpec s = engineLikeSim(sm::LatencyMode::Normal, StreamFormat{48000, 2, 0x3, SampleType::Float32}, 60.0);
+    s.events.push_back(SimEvent{30.0, 35.0, SimEvent::NoPackets});
+    s.statsFromSec = 35.0;
+    const SimResult r = runSim(s);
+    printEngineSim("normal/48k2/gap5s", r);
+    CHECK(r.lagOff);
+    CHECK(r.lagOffReason == sm::LagOffReason::OutOfRange);
+    CHECK_BETWEEN(r.lagOffAtSec, 30.0, 30.1);  // 공백이 시작되고 곧 끈다 (그 전에는 켜져 있었다)
+    CHECK_EQ(r.finalStats.underruns, uint64_t{1});
+    CHECK_EQ(r.underruns, uint64_t{0});
+    CHECK_EQ(r.deviceStarved, uint64_t{0});
+    CHECK(r.finalStats.flowing);
 }

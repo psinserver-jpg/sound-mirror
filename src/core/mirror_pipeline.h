@@ -1,6 +1,7 @@
 #pragma once
 // 캡처 패킷 -> 렌더 버퍼 (플랫폼 독립)
-// 형식 변환, 채널 매핑, 리샘플링, 클럭 보정, priming·넘침·모자람 처리, 볼륨 램프, 통계를 맡는다.
+// 형식 변환, 채널 매핑, 리샘플링, 클럭 보정, priming·넘침·모자람 처리, 볼륨 램프,
+// 다운믹스 피크 리미터, 통계를 맡는다.
 // 한 스레드(오디오 스레드)에서만 호출한다. 메모리 할당은 configure()에서만 한다.
 #include <cstddef>
 #include <cstdint>
@@ -74,6 +75,10 @@ private:
     void finishVolumeRamp();
     // 페이드인 -> 볼륨 램프 (float 버퍼, 출력 채널, frames 프레임)
     void applyGains(float* buf, size_t frames);
+    // 다운믹스 피크 리미터 (float 버퍼, 출력 채널, frames 프레임). 지연 없음, 상한 0.98.
+    // 프레임마다 모든 채널 |x|의 최댓값 peak x g가 상한을 넘으면 g = 상한 / peak로 바로 내리고,
+    // 그 프레임에 g를 곱한 뒤 g를 시간 상수 80ms로 1 쪽으로 올린다
+    void applyLimiter(float* buf, size_t frames);
     // underrun 직전: 마지막 min(produced, 2ms) 프레임을 선형으로 줄인다
     void fadeOutTail(float* buf, size_t produced) const;
 
@@ -102,6 +107,9 @@ private:
     size_t fadeOutFrames_ = 96;     // 2ms (출력 프레임)
     size_t fadeInTotal_ = 0;        // 진행 중인 페이드인 길이 (0이면 없음)
     size_t fadeInPos_ = 0;
+    bool limiterOn_ = false;        // 채널 매핑이 소리를 더할 때(maxRowGain > 1)만 켠다
+    double limiterGain_ = 1.0;      // 리미터 이득 g. configure·reset에서 1
+    double limiterRelease_ = 0.0;   // 프레임마다 g += (1 - g) x 이 값 (시간 상수 80ms)
     PipelineStats stats_{};
     bool configured_ = false;
 };

@@ -5,6 +5,7 @@
 //   0x60F 5.1(옆)  : FL FR FC LFE SL SR
 //   0x63F 7.1      : FL FR FC LFE BL BR SL SR
 //   0x13F 6.1      : FL FR FC LFE BL BR BC
+// 다운믹스로 한 출력의 |이득| 합이 1을 넘는 행렬은 규칙대로 적은 행렬에 scaled(..., kDownmix)를 씌워 적는다.
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -22,8 +23,18 @@ namespace {
 // 0.7071을 그대로 쓰면 channel_map_process_mixes의 기대값이 약 5e-6 달라져 허용 오차 1e-6을 넘는다.
 constexpr double kH = 0.70710678;
 constexpr double kTol = 1e-6;
+// 출력 한 채널의 |이득| 합이 1을 넘으면(다운믹스로 소리가 더해지면) 행렬 전체에 곱하는 값 (-3dB)
+constexpr double kDownmix = 0.70710678;
 
 using Matrix = std::vector<std::vector<double>>;  // want[출력][입력]
+
+// 행렬의 모든 칸에 s를 곱한다
+Matrix scaled(Matrix m, double s) {
+    for (std::vector<double>& row : m) {
+        for (double& v : row) v *= s;
+    }
+    return m;
+}
 
 // 이득 행렬 전체를 기대값과 비교한다. 다른 칸은 stderr에 적고 false를 돌려준다.
 bool matrixIs(const sm::ChannelMapper& m, const Matrix& want) {
@@ -142,11 +153,13 @@ SM_TEST(channel_map_51_to_stereo) {
     sm::ChannelMapper m;
     m.configure(6, 0x3Fu, 2, 0x3u);
     CHECK(!m.isIdentity());
-    // FL = FL + FC·0.7071 + BL·0.7071, FR = FR + FC·0.7071 + BR·0.7071. LFE는 버린다
-    CHECK(matrixIs(m, {
-                          {1, 0, kH, 0, kH, 0},
-                          {0, 1, kH, 0, 0, kH},
-                      }));
+    // FL = FL + FC·0.7071 + BL·0.7071, FR = FR + FC·0.7071 + BR·0.7071. LFE는 버린다.
+    // 한 출력의 합이 2.414라서 행렬 전체를 -3dB 줄인다
+    CHECK(matrixIs(m, scaled({
+                                 {1, 0, kH, 0, kH, 0},
+                                 {0, 1, kH, 0, 0, kH},
+                             },
+                             kDownmix)));
 }
 
 SM_TEST(channel_map_71_to_stereo) {
@@ -154,11 +167,13 @@ SM_TEST(channel_map_71_to_stereo) {
     sm::ChannelMapper m;
     m.configure(8, 0x63Fu, 2, 0x3u);
     CHECK(!m.isIdentity());
-    // FL = FL + (FC + BL + SL)·0.7071, FR = FR + (FC + BR + SR)·0.7071. LFE는 0
-    CHECK(matrixIs(m, {
-                          {1, 0, kH, 0, kH, 0, kH, 0},
-                          {0, 1, kH, 0, 0, kH, 0, kH},
-                      }));
+    // FL = FL + (FC + BL + SL)·0.7071, FR = FR + (FC + BR + SR)·0.7071. LFE는 0.
+    // 한 출력의 합이 3.121이라서 행렬 전체를 -3dB 줄인다
+    CHECK(matrixIs(m, scaled({
+                                 {1, 0, kH, 0, kH, 0, kH, 0},
+                                 {0, 1, kH, 0, 0, kH, 0, kH},
+                             },
+                             kDownmix)));
     CHECK_EQ(m.gain(0, 3), 0.0f);
     CHECK_EQ(m.gain(1, 3), 0.0f);
 
@@ -166,7 +181,7 @@ SM_TEST(channel_map_71_to_stereo) {
     const float in[8] = {0.0f, 0.0f, 0.0f, 0.8f, 0.0f, 0.0f, 0.5f, -0.25f};
     float out[2] = {9.0f, 9.0f};
     m.process(in, out, 1);
-    CHECK(samplesAre(out, {0.5 * kH, -0.25 * kH}, kTol));
+    CHECK(samplesAre(out, {0.5 * kH * kDownmix, -0.25 * kH * kDownmix}, kTol));
 }
 
 SM_TEST(channel_map_stereo_to_71) {
@@ -226,23 +241,66 @@ SM_TEST(channel_map_unassigned_channels) {
     CHECK(matrixIs(m, {{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}}));
 
     // 위치 있는 입력(FC)은 위치 없는 출력으로 가지 않는다. 입력: FL FR FC (위치 없음)
+    // FL 합이 1.707이라 전체(위치 없는 채널끼리의 1.0 포함)를 -3dB 줄인다
     m.configure(4, 0x7u, 4, 0x3u);
     CHECK(!m.isIdentity());
-    CHECK(matrixIs(m, {{1, 0, kH, 0}, {0, 1, kH, 0}, {0, 0, 0, 0}, {0, 0, 0, 1}}));
+    CHECK(matrixIs(m, scaled({{1, 0, kH, 0}, {0, 1, kH, 0}, {0, 0, 0, 0}, {0, 0, 0, 1}}, kDownmix)));
 }
 
 SM_TEST(channel_map_process_mixes) {
     sm::ChannelMapper m;
     m.configure(6, 0x3Fu, 2, 0x3u);
-    // 프레임 2개, 각각 FL FR FC LFE BL BR
+    // 프레임 2개, 각각 FL FR FC LFE BL BR. 다운믹스라 결과 전체가 -3dB
     const float in[12] = {0.1f, 0.2f, 0.4f, 0.9f, 0.3f, 0.5f, -0.2f, 0.05f, -0.1f, -0.9f, 0.6f, -0.3f};
     float out[5] = {9.0f, 9.0f, 9.0f, 9.0f, 9.0f};
     m.process(in, out, 2);
-    CHECK_NEAR(out[0], 0.1 + 0.4 * kH + 0.3 * kH, 1e-6);
-    CHECK_NEAR(out[1], 0.2 + 0.4 * kH + 0.5 * kH, 1e-6);
-    CHECK_NEAR(out[2], -0.2 - 0.1 * kH + 0.6 * kH, 1e-6);
-    CHECK_NEAR(out[3], 0.05 - 0.1 * kH - 0.3 * kH, 1e-6);
+    CHECK_NEAR(out[0], (0.1 + 0.4 * kH + 0.3 * kH) * kDownmix, 1e-6);
+    CHECK_NEAR(out[1], (0.2 + 0.4 * kH + 0.5 * kH) * kDownmix, 1e-6);
+    CHECK_NEAR(out[2], (-0.2 - 0.1 * kH + 0.6 * kH) * kDownmix, 1e-6);
+    CHECK_NEAR(out[3], (0.05 - 0.1 * kH - 0.3 * kH) * kDownmix, 1e-6);
     CHECK_EQ(out[4], 9.0f);
+}
+
+SM_TEST(channel_map_max_row_gain) {
+    // 출력 행마다 |이득| 합의 최댓값 (-3dB를 곱한 뒤). 파이프라인은 이 값이 1을 넘을 때만 리미터를 건다
+    sm::ChannelMapper m;
+    m.configure(6, 0x3Fu, 2, 0x3u);
+    CHECK_NEAR(m.maxRowGain(), (1.0 + 2.0 * kH) * kDownmix, 1e-6);  // 2.414 x 0.7071 = 1.707
+    m.configure(8, 0x63Fu, 2, 0x3u);
+    CHECK_NEAR(m.maxRowGain(), (1.0 + 3.0 * kH) * kDownmix, 1e-6);  // 3.121 x 0.7071 = 2.207
+    m.configure(8, 0x63Fu, 6, 0x3Fu);
+    CHECK_NEAR(m.maxRowGain(), 2.0 * kDownmix, 1e-6);  // BL + SL -> BL
+    // identity는 그대로 1
+    m.configure(2, 0x3u, 2, 0x3u);
+    CHECK(m.isIdentity());
+    CHECK_EQ(m.maxRowGain(), 1.0f);
+    m.configure(8, 0, 8, 0);
+    CHECK_EQ(m.maxRowGain(), 1.0f);
+
+    // 합이 1을 넘지 않으면(업믹스, 모노로 평균, 자리만 바꿈) 줄이지 않는다
+    m.configure(1, 0, 2, 0);
+    CHECK_NEAR(m.maxRowGain(), 1.0, 1e-6);
+    CHECK_EQ(m.gain(0, 0), 1.0f);
+    m.configure(2, 0x3u, 8, 0x63Fu);
+    CHECK_NEAR(m.maxRowGain(), 1.0, 1e-6);
+    CHECK_EQ(m.gain(0, 0), 1.0f);
+    m.configure(2, 0, 1, 0);
+    CHECK_NEAR(m.maxRowGain(), 1.0, 1e-6);
+    CHECK_EQ(m.gain(0, 0), 0.5f);
+    m.configure(8, 0x63Fu, 1, 0);  // 1/7씩 7개: float로 더해도 1 + 1e-6을 넘지 않는다
+    CHECK_NEAR(m.maxRowGain(), 1.0, 1e-6);
+    CHECK_NEAR(m.gain(0, 0), 1.0 / 7.0, 1e-7);
+    m.configure(6, 0x3Fu, 6, 0x60Fu);
+    CHECK_NEAR(m.maxRowGain(), 1.0, 1e-6);
+    CHECK_EQ(m.gain(4, 4), 1.0f);
+
+    // 섞을 것이 없으면 0 (설정 전, 입력 0채널, 출력 0채널)
+    sm::ChannelMapper fresh;
+    CHECK_EQ(fresh.maxRowGain(), 0.0f);
+    m.configure(0, 0, 2, 0);
+    CHECK_EQ(m.maxRowGain(), 0.0f);
+    m.configure(2, 0, 0, 0);
+    CHECK_EQ(m.maxRowGain(), 0.0f);
 }
 
 // ---- 계획서 목록 밖의 보강 테스트 ----
@@ -311,26 +369,28 @@ SM_TEST(channel_map_downmix_to_mono) {
 
 SM_TEST(channel_map_71_to_51) {
     sm::ChannelMapper m;
-    // 7.1 -> 5.1(뒤): BL BR은 그대로, SL->BL, SR->BR 1.0
+    // 7.1 -> 5.1(뒤): BL BR은 그대로, SL->BL, SR->BR 1.0. BL 합이 2라서 전체를 -3dB 줄인다
     m.configure(8, 0x63Fu, 6, 0x3Fu);
-    CHECK(matrixIs(m, {
-                          {1, 0, 0, 0, 0, 0, 0, 0},
-                          {0, 1, 0, 0, 0, 0, 0, 0},
-                          {0, 0, 1, 0, 0, 0, 0, 0},
-                          {0, 0, 0, 1, 0, 0, 0, 0},
-                          {0, 0, 0, 0, 1, 0, 1, 0},
-                          {0, 0, 0, 0, 0, 1, 0, 1},
-                      }));
-    // 7.1 -> 5.1(옆): SL SR은 그대로, BL->SL, BR->SR 1.0
+    CHECK(matrixIs(m, scaled({
+                                 {1, 0, 0, 0, 0, 0, 0, 0},
+                                 {0, 1, 0, 0, 0, 0, 0, 0},
+                                 {0, 0, 1, 0, 0, 0, 0, 0},
+                                 {0, 0, 0, 1, 0, 0, 0, 0},
+                                 {0, 0, 0, 0, 1, 0, 1, 0},
+                                 {0, 0, 0, 0, 0, 1, 0, 1},
+                             },
+                             kDownmix)));
+    // 7.1 -> 5.1(옆): SL SR은 그대로, BL->SL, BR->SR 1.0. 역시 -3dB
     m.configure(8, 0x63Fu, 6, 0x60Fu);
-    CHECK(matrixIs(m, {
-                          {1, 0, 0, 0, 0, 0, 0, 0},
-                          {0, 1, 0, 0, 0, 0, 0, 0},
-                          {0, 0, 1, 0, 0, 0, 0, 0},
-                          {0, 0, 0, 1, 0, 0, 0, 0},
-                          {0, 0, 0, 0, 1, 0, 1, 0},
-                          {0, 0, 0, 0, 0, 1, 0, 1},
-                      }));
+    CHECK(matrixIs(m, scaled({
+                                 {1, 0, 0, 0, 0, 0, 0, 0},
+                                 {0, 1, 0, 0, 0, 0, 0, 0},
+                                 {0, 0, 1, 0, 0, 0, 0, 0},
+                                 {0, 0, 0, 1, 0, 0, 0, 0},
+                                 {0, 0, 0, 0, 1, 0, 1, 0},
+                                 {0, 0, 0, 0, 0, 1, 0, 1},
+                             },
+                             kDownmix)));
     // 5.1 -> 7.1: 같은 위치로만 보내고 SL SR은 비워 둔다 (업믹스 안 함)
     m.configure(6, 0x3Fu, 8, 0x63Fu);
     CHECK(matrixIs(m, {
@@ -348,34 +408,37 @@ SM_TEST(channel_map_71_to_51) {
 SM_TEST(channel_map_back_center_fallbacks) {
     sm::ChannelMapper m;
     // 6.1 기본 배치(0x13F): FL FR FC LFE BL BR BC
-    // 출력에 BL·BR이 있으면 BC는 BL·BR에 각 0.7071
+    // 출력에 BL·BR이 있으면 BC는 BL·BR에 각 0.7071. BL 합이 1.707이라 전체를 -3dB 줄인다
     m.configure(7, 0, 8, 0x63Fu);
-    CHECK(matrixIs(m, {
-                          {1, 0, 0, 0, 0, 0, 0},
-                          {0, 1, 0, 0, 0, 0, 0},
-                          {0, 0, 1, 0, 0, 0, 0},
-                          {0, 0, 0, 1, 0, 0, 0},
-                          {0, 0, 0, 0, 1, 0, kH},
-                          {0, 0, 0, 0, 0, 1, kH},
-                          {0, 0, 0, 0, 0, 0, 0},
-                          {0, 0, 0, 0, 0, 0, 0},
-                      }));
-    // BL·BR이 없고 SL·SR이 있으면 SL·SR에 각 0.7071 (BL->SL, BR->SR도 함께)
+    CHECK(matrixIs(m, scaled({
+                                 {1, 0, 0, 0, 0, 0, 0},
+                                 {0, 1, 0, 0, 0, 0, 0},
+                                 {0, 0, 1, 0, 0, 0, 0},
+                                 {0, 0, 0, 1, 0, 0, 0},
+                                 {0, 0, 0, 0, 1, 0, kH},
+                                 {0, 0, 0, 0, 0, 1, kH},
+                                 {0, 0, 0, 0, 0, 0, 0},
+                                 {0, 0, 0, 0, 0, 0, 0},
+                             },
+                             kDownmix)));
+    // BL·BR이 없고 SL·SR이 있으면 SL·SR에 각 0.7071 (BL->SL, BR->SR도 함께). 역시 -3dB
     m.configure(7, 0, 6, 0x60Fu);
-    CHECK(matrixIs(m, {
-                          {1, 0, 0, 0, 0, 0, 0},
-                          {0, 1, 0, 0, 0, 0, 0},
-                          {0, 0, 1, 0, 0, 0, 0},
-                          {0, 0, 0, 1, 0, 0, 0},
-                          {0, 0, 0, 0, 1, 0, kH},
-                          {0, 0, 0, 0, 0, 1, kH},
-                      }));
-    // 둘 다 없으면 FL·FR에 각 0.5
+    CHECK(matrixIs(m, scaled({
+                                 {1, 0, 0, 0, 0, 0, 0},
+                                 {0, 1, 0, 0, 0, 0, 0},
+                                 {0, 0, 1, 0, 0, 0, 0},
+                                 {0, 0, 0, 1, 0, 0, 0},
+                                 {0, 0, 0, 0, 1, 0, kH},
+                                 {0, 0, 0, 0, 0, 1, kH},
+                             },
+                             kDownmix)));
+    // 둘 다 없으면 FL·FR에 각 0.5. 역시 -3dB
     m.configure(7, 0, 2, 0x3u);
-    CHECK(matrixIs(m, {
-                          {1, 0, kH, 0, kH, 0, 0.5},
-                          {0, 1, kH, 0, 0, kH, 0.5},
-                      }));
+    CHECK(matrixIs(m, scaled({
+                                 {1, 0, kH, 0, kH, 0, 0.5},
+                                 {0, 1, kH, 0, 0, kH, 0.5},
+                             },
+                             kDownmix)));
 }
 
 SM_TEST(channel_map_wide_and_top_to_stereo) {
@@ -385,37 +448,41 @@ SM_TEST(channel_map_wide_and_top_to_stereo) {
                           sm::kSpeakerTBR;
     sm::ChannelMapper m;
     m.configure(11, mask, 2, 0x3u);
-    CHECK(matrixIs(m, {
-                          {1, 0, 1, 0, 0.5, kH, 0.5, 0, kH, 0.5, 0},
-                          {0, 1, 0, 1, 0.5, 0, 0.5, kH, 0, 0.5, kH},
-                      }));
+    // 합이 1을 넘는 다운믹스라 -3dB (줄인 뒤에도 합은 4.18. 남는 피크는 파이프라인 리미터 몫)
+    CHECK(matrixIs(m, scaled({
+                                 {1, 0, 1, 0, 0.5, kH, 0.5, 0, kH, 0.5, 0},
+                                 {0, 1, 0, 1, 0.5, 0, 0.5, kH, 0, 0.5, kH},
+                             },
+                             kDownmix)));
 }
 
 SM_TEST(channel_map_many_channels_default_mask) {
     // 9채널 이상은 하위 n비트: 10채널 0x3FF = FL FR FC LFE BL BR FLC FRC BC SL
     sm::ChannelMapper m;
     m.configure(10, 0, 2, 0);
-    CHECK(matrixIs(m, {
-                          {1, 0, kH, 0, kH, 0, 1, 0, 0.5, kH},
-                          {0, 1, kH, 0, 0, kH, 0, 1, 0.5, 0},
-                      }));
+    CHECK(matrixIs(m, scaled({
+                                 {1, 0, kH, 0, kH, 0, 1, 0, 0.5, kH},
+                                 {0, 1, kH, 0, 0, kH, 0, 1, 0.5, 0},
+                             },
+                             kDownmix)));
 }
 
 SM_TEST(channel_map_missing_targets_are_dropped) {
     sm::ChannelMapper m;
     // 대상 채널이 출력에 없으면 그 항목은 버린다
-    // 7.1 -> FC LFE: 앞·뒤·옆 채널은 갈 곳이 없다
+    // 7.1 -> FC LFE: 앞·뒤·옆 채널은 갈 곳이 없다 (합이 1이라 줄이지 않는다)
     m.configure(8, 0x63Fu, 2, 0xCu);
     CHECK(matrixIs(m, {
                           {0, 0, 1, 0, 0, 0, 0, 0},
                           {0, 0, 0, 1, 0, 0, 0, 0},
                       }));
-    // 5.1 -> BL BR: FC는 FL·FR이 없어 출력 0번(BL)에 1.0. FL FR LFE는 버린다
+    // 5.1 -> BL BR: FC는 FL·FR이 없어 출력 0번(BL)에 1.0. FL FR LFE는 버린다. BL 합이 2라 -3dB
     m.configure(6, 0x3Fu, 2, 0x30u);
-    CHECK(matrixIs(m, {
-                          {0, 0, 1, 0, 1, 0},
-                          {0, 0, 0, 0, 0, 1},
-                      }));
+    CHECK(matrixIs(m, scaled({
+                                 {0, 0, 1, 0, 1, 0},
+                                 {0, 0, 0, 0, 0, 1},
+                             },
+                             kDownmix)));
 }
 
 SM_TEST(channel_map_partial_pairs) {
@@ -425,21 +492,23 @@ SM_TEST(channel_map_partial_pairs) {
     // 모노 -> FL FC: FR이 없어 FC에 1.0
     m.configure(1, 0, 2, 0x5u);
     CHECK(matrixIs(m, {{0}, {1}}));
-    // 5.1 -> FL BL: FC는 FL·FR 쌍이 없어 출력 0번(FL)에 1.0. FR과 BR은 갈 곳이 없어 버린다
+    // 5.1 -> FL BL: FC는 FL·FR 쌍이 없어 출력 0번(FL)에 1.0. FR과 BR은 갈 곳이 없어 버린다. FL 합이 2라 -3dB
     m.configure(6, 0x3Fu, 2, 0x11u);
-    CHECK(matrixIs(m, {
-                          {1, 0, 1, 0, 0, 0},
-                          {0, 0, 0, 0, 1, 0},
-                      }));
-    // 6.1 -> FL FR BL SL SR (0x613): BC는 BL·BR 쌍이 없어 SL·SR에 각 0.7071. BR은 SR로
+    CHECK(matrixIs(m, scaled({
+                                 {1, 0, 1, 0, 0, 0},
+                                 {0, 0, 0, 0, 1, 0},
+                             },
+                             kDownmix)));
+    // 6.1 -> FL FR BL SL SR (0x613): BC는 BL·BR 쌍이 없어 SL·SR에 각 0.7071. BR은 SR로. FL 합이 1.707이라 -3dB
     m.configure(7, 0, 5, 0x613u);
-    CHECK(matrixIs(m, {
-                          {1, 0, kH, 0, 0, 0, 0},
-                          {0, 1, kH, 0, 0, 0, 0},
-                          {0, 0, 0, 0, 1, 0, 0},
-                          {0, 0, 0, 0, 0, 0, kH},
-                          {0, 0, 0, 0, 0, 1, kH},
-                      }));
+    CHECK(matrixIs(m, scaled({
+                                 {1, 0, kH, 0, 0, 0, 0},
+                                 {0, 1, kH, 0, 0, 0, 0},
+                                 {0, 0, 0, 0, 1, 0, 0},
+                                 {0, 0, 0, 0, 0, 0, kH},
+                                 {0, 0, 0, 0, 0, 1, kH},
+                             },
+                             kDownmix)));
 }
 
 SM_TEST(channel_map_dropped_channel_does_not_leak) {
@@ -450,8 +519,8 @@ SM_TEST(channel_map_dropped_channel_does_not_leak) {
     const float in[6] = {0.1f, 0.2f, 0.0f, qnan, 0.0f, 0.0f};
     float out[2] = {9.0f, 9.0f};
     m.process(in, out, 1);
-    CHECK_EQ(out[0], 0.1f);
-    CHECK_EQ(out[1], 0.2f);
+    CHECK_NEAR(out[0], 0.1 * kDownmix, 1e-7);  // NaN이면 비교가 거짓이라 여기서 걸린다
+    CHECK_NEAR(out[1], 0.2 * kDownmix, 1e-7);
 }
 
 SM_TEST(channel_map_reconfigure_and_bounds) {

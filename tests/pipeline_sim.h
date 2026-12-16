@@ -4,16 +4,23 @@
 // 그 사이에서 MirrorPipeline을 엔진(Task 8)과 같은 순서로 부른다.
 //
 // - 캡처 패킷 i는 원본 프레임 [i*N, (i+1)*N)을 담는다 (N = srcPeriodMs * inRate / 1000).
-//   끝 시각 end_i = (i+1) * srcPeriod / (1 + srcPpm*1e-6), 도착 시각 = end_i + U(0, jitterMs).
+//   시작 시각 start_i = i * srcPeriod / (1 + srcPpm*1e-6), 끝 시각 end_i = start_{i+1}.
 //   내용은 원본 시간축에서 위상이 이어지는 톤이다.
+// - 패킷은 burst개씩 묶여 온다. 묶음은 마지막 패킷의 end + U(0, jitterMs)에 한꺼번에 도착한다
+//   (burst 1이면 패킷마다 end_i + U(0, jitterMs)).
 // - 렌더 이벤트 k는 k * dstPeriod / (1 + dstPpm*1e-6) + U(0, jitterMs)에 일어난다.
 // - 대상 장치는 시작할 때 renderTargetFrames만큼 무음을 써 둔 상태이고,
 //   t * outRate * (1 + dstPpm*1e-6)로 소비한다. 모자라면 굶은 것으로 센다.
 // - 이벤트 처리: 도착한 패킷 push -> 굶었으면 noteDiscontinuity -> lag 계산 -> render
+//   -> (useLagGuard면) LagGuard::noteUnderruns
+// - lag는 엔진 식으로 잰다: raw = (t - 마지막 패킷 첫 프레임의 보고 시각) x inRate - 그 패킷 프레임 수.
+//   보고 시각은 start_i - lagBiasMs다. useLagGuard면 엔진처럼 LagGuard::accept(raw, t),
+//   아니면 max(0, raw)를 render에 넘긴다.
 // - 지터는 seed로 만든 결정적 의사난수다.
 #include <cstdint>
 #include <vector>
 
+#include "core/lag_guard.h"
 #include "core/mirror_pipeline.h"
 
 struct SimEvent {
@@ -35,6 +42,10 @@ struct SimSpec {
     double renderBufferMs = 50;               // 대상 장치 버퍼 크기
     double seconds = 60;
     bool useCaptureLag = true;                // false면 lag 0
+    double lagBiasMs = 0;                     // 보고된 패킷 타임스탬프가 실제보다 이만큼 이르다 (측정 lag가 그만큼 크다)
+    int burst = 1;                            // 패킷이 burst개씩 묶여, 묶음의 마지막 패킷이 도착할 때 한꺼번에 도착한다
+    bool useLagGuard = false;                 // true면 엔진처럼 sm::LagGuard로 lag를 거른다
+                                              // ({inRate, cfg.targetBufferMs, cfg.resamplerTaps})
     std::vector<SimEvent> events;
     double toneHz = 1000;
     float toneAmp = 0.25f;
@@ -52,6 +63,12 @@ struct SimResult {
     // [recordFromSec, recordFromSec + recordSeconds) 동안 render한 출력 (float, interleaved, 출력 채널)
     std::vector<float> recorded;
     sm::PipelineStats finalStats;
+    // lag 상태 (useLagGuard일 때만): 끝났을 때 꺼져 있었는지, 끈 이유와 시각(초)
+    bool lagOff = false;
+    sm::LagOffReason lagOffReason = sm::LagOffReason::None;
+    double lagOffAtSec = 0;
+    // 엔진 식으로 잰 lag(자르기 전)의 범위 (ms, 시뮬레이션 전체, 진단용. 잰 적이 없으면 0)
+    double minRawLagMs = 0, maxRawLagMs = 0;
 };
 
 // spec.cfg로 파이프라인을 만들어 seconds초를 흉내 낸다. configure가 실패하면 빈 결과.

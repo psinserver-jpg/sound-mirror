@@ -3,6 +3,7 @@
 // - makeSine: 모든 채널이 같은 사인인 interleaved float 신호
 // - fitSine:  정밀 사인 맞춤. 주파수를 2단계(0.01Hz 거친 격자 -> 황금분할)로 찾고 SNR을 잰다
 // - rms:      한 채널의 RMS
+// - peakAbs:  한 채널의 |x| 최댓값 (모든 표본은 channels = 1, frames = 표본 수로 부른다)
 // 사용 예: SineFit f = fitSine(out.data(), frames, 2, 0, 1000.0, 48000.0);  // f.snrDb, f.freq
 #include <cmath>
 #include <cstddef>
@@ -251,4 +252,17 @@ inline double rms(const float* x, size_t frames, uint16_t channels, uint16_t ch)
         sum += v * v;
     }
     return std::sqrt(sum / static_cast<double>(frames));
+}
+
+// ch 채널의 |x| 최댓값 (frames 프레임). NaN이 있으면 NaN을 돌려준다 (비교 검사에서 걸리게)
+inline double peakAbs(const float* x, size_t frames, uint16_t channels, uint16_t ch) {
+    if (x == nullptr || frames == 0 || channels == 0 || ch >= channels) return 0.0;
+    const size_t nch = channels;
+    double peak = 0.0;
+    for (size_t n = 0; n < frames; ++n) {
+        const double a = std::fabs(static_cast<double>(x[n * nch + ch]));
+        if (std::isnan(a)) return a;
+        if (a > peak) peak = a;
+    }
+    return peak;
 }

@@ -7,6 +7,7 @@
 #include <limits>
 
 #include "core/audio_format.h"
+#include "core/lag_guard.h"
 #include "core/latency.h"
 
 namespace {
@@ -86,9 +87,11 @@ SimResult runSim(const SimSpec& spec) {
     const double srcScale = 1.0 + spec.srcPpm * 1e-6;  // 원본 클럭 / 실제 시간
     const double dstScale = 1.0 + spec.dstPpm * 1e-6;  // 대상 클럭 / 실제 시간
     const double jitterSec = std::max(0.0, spec.jitterMs) / 1000.0;
-    if (!(srcScale > 0.0) || !(dstScale > 0.0) || !(spec.dstPeriodMs > 0.0)) return result;
+    const double biasSec = spec.lagBiasMs / 1000.0;
+    if (!(srcScale > 0.0) || !(dstScale > 0.0) || !(spec.dstPeriodMs > 0.0) || !std::isfinite(biasSec)) return result;
+    const uint64_t burst = static_cast<uint64_t>(std::max(1, spec.burst));
 
-    // 캡처 패킷: 패킷 i는 원본 프레임 [i*N, (i+1)*N), 끝 시각 (i+1) * N / (inRate * srcScale)
+    // 캡처 패킷: 패킷 i는 원본 프레임 [i*N, (i+1)*N), 시작 시각 i * N / (inRate * srcScale)
     const size_t packetFrames = std::max<size_t>(1, msToFrames(spec.srcPeriodMs, inRate));
     const double packetSec = static_cast<double>(packetFrames) / (inRate * srcScale);
     const double cyclesPerFrame = spec.toneHz / inRate;
@@ -113,11 +116,18 @@ SimResult runSim(const SimSpec& spec) {
     SimRng packetRng(static_cast<uint64_t>(spec.seed) * 2u);
     SimRng renderRng(static_cast<uint64_t>(spec.seed) * 2u + 1u);
 
-    uint64_t nextPacket = 0;  // 다음에 도착할 패킷 번호
-    double nextEnd = packetSec;
-    double nextArrival = nextEnd + jitterSec * packetRng.uniform();
+    // 캡처 지연 안전장치 (엔진과 같은 설정)
+    const bool guardOn = spec.useCaptureLag && spec.useLagGuard;
+    sm::LagGuard guard;
+    if (guardOn) guard.configure(sm::LagGuardConfig{inRate, spec.cfg.targetBufferMs, spec.cfg.resamplerTaps});
+
+    // 패킷은 burst개씩 묶음으로 온다. 묶음은 마지막 패킷의 끝 + U(0, jitter)에 도착한다
+    uint64_t nextPacket = 0;  // 다음에 도착할 패킷 번호 (늘 묶음의 첫 패킷)
+    double nextArrival = static_cast<double>(burst) * packetSec + jitterSec * packetRng.uniform();
     bool anyPushed = false;
-    double lastPushedEnd = 0.0;
+    double lastPushedStart = 0.0;  // 마지막으로 push한 패킷 첫 프레임의 실제 시각
+    double minRawLag = std::numeric_limits<double>::infinity();
+    double maxRawLag = -std::numeric_limits<double>::infinity();
 
     double written = static_cast<double>(renderTargetFrames);  // 시작할 때 무음을 써 둔 상태
     double consumedShift = 0.0;                                 // 굶은 동안 당긴 소비 기준
@@ -136,10 +146,13 @@ SimResult runSim(const SimSpec& spec) {
             base = pipe.stats();
         }
 
-        // 1. 그때까지 도착한 패킷을 모두 push한다 (순서대로)
+        // 1. 그때까지 도착한 묶음의 패킷을 모두 push한다 (순서대로)
         while (nextArrival <= t) {
-            if (!inEvent(spec.events, SimEvent::NoPackets, nextEnd)) {
-                const bool silent = inEvent(spec.events, SimEvent::SilentPackets, nextEnd);
+            for (uint64_t j = 0; j < burst; ++j, ++nextPacket) {
+                const double start = static_cast<double>(nextPacket) * packetSec;
+                const double end = static_cast<double>(nextPacket + 1) * packetSec;
+                if (inEvent(spec.events, SimEvent::NoPackets, end)) continue;
+                const bool silent = inEvent(spec.events, SimEvent::SilentPackets, end);
                 if (!silent) {
                     fillTone(packetFloat.data(), nextPacket * packetFrames, packetFrames, inCh, cyclesPerFrame,
                              static_cast<double>(spec.toneAmp));
@@ -147,11 +160,9 @@ SimResult runSim(const SimSpec& spec) {
                 }
                 pipe.pushCapture(packetBytes.data(), packetFrames, silent);
                 anyPushed = true;
-                lastPushedEnd = nextEnd;
+                lastPushedStart = start;
             }
-            ++nextPacket;
-            nextEnd = static_cast<double>(nextPacket + 1) * packetSec;
-            nextArrival = nextEnd + jitterSec * packetRng.uniform();
+            nextArrival = static_cast<double>(nextPacket + burst) * packetSec + jitterSec * packetRng.uniform();
         }
 
         // 2. 대상 장치가 굶었으면 (엔진과 같이) 불연속을 알리고, 소비 기준을 당겨 padding = 0
@@ -164,15 +175,22 @@ SimResult runSim(const SimSpec& spec) {
             pipe.noteDiscontinuity();
         }
 
-        // 3. 캡처 지연: 마지막으로 push한 패킷의 끝 이후 원본이 재생한 양
+        // 3. 캡처 지연 (엔진 식): (지금 - 마지막 패킷 첫 프레임의 보고 시각) x inRate - 그 패킷 프레임 수.
+        //    보고 시각은 실제보다 lagBiasMs 이르다. 안전장치를 쓰면 엔진처럼 거른다
         double lag = 0.0;
-        if (spec.useCaptureLag && anyPushed) lag = std::max(0.0, (t - lastPushedEnd) * inRate * srcScale);
+        if (spec.useCaptureLag && anyPushed) {
+            const double raw = (t - (lastPushedStart - biasSec)) * inRate - static_cast<double>(packetFrames);
+            minRawLag = std::min(minRawLag, raw);
+            maxRawLag = std::max(maxRawLag, raw);
+            lag = guardOn ? guard.accept(raw, t) : std::max(0.0, raw);
+        }
 
         // 4. 렌더
         const uint32_t paddingFrames = static_cast<uint32_t>(std::min(std::floor(padding), kMaxU32));
         const uint32_t n = sm::framesToWrite(renderTargetFrames, paddingFrames, renderBufferFrames);
         pipe.render(renderBytes.data(), n, lag);
         written += static_cast<double>(n);
+        if (guardOn) guard.noteUnderruns(pipe.stats().underruns, t);
 
         if (recording && n > 0 && t >= spec.recordFromSec && t < recordEndSec) {
             const size_t count = static_cast<size_t>(n) * outCh;
@@ -194,6 +212,15 @@ SimResult runSim(const SimSpec& spec) {
         result.discontinuities = result.finalStats.discontinuities - base.discontinuities;
         result.minBufferedMs = minMs;
         result.maxBufferedMs = maxMs;
+    }
+    if (guardOn && !guard.enabled()) {
+        result.lagOff = true;
+        result.lagOffReason = guard.offReason();
+        result.lagOffAtSec = guard.offAtSec();
+    }
+    if (minRawLag <= maxRawLag) {
+        result.minRawLagMs = minRawLag * 1000.0 / inRate;
+        result.maxRawLagMs = maxRawLag * 1000.0 / inRate;
     }
     return result;
 }

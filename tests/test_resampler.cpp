@@ -8,6 +8,7 @@
 #include <sstream>
 #include <vector>
 
+#include "core/lag_guard.h"
 #include "core/resampler.h"
 #include "test_framework.h"
 #include "test_signal.h"
@@ -108,18 +109,31 @@ SnrResult measureSine(double inRate, double outRate, double adjust, double toneH
     return r;
 }
 
-// 사인 톤을 inRate -> outRate로 흘린 뒤 출력 0.5초 뒤 1초 구간의 RMS / 입력 RMS (dB)
-double passGainDb(double inRate, double outRate, double toneHz) {
+// 사인 톤을 cfg(스테레오)로 흘린 뒤 출력 0.5초 뒤 1초 구간의 RMS / 입력 RMS (dB)
+double passGainDb(const ResamplerConfig& cfg, double toneHz) {
     StreamResampler rs;
-    rs.configure(makeConfig(inRate, outRate, 2));
-    const std::vector<float> in = makeSine(toneHz, inRate, static_cast<size_t>(2.0 * inRate), 2, 0.5f);
+    rs.configure(cfg);
+    const std::vector<float> in = makeSine(toneHz, cfg.inRate, static_cast<size_t>(2.0 * cfg.inRate), 2, 0.5f);
     const std::vector<float> out = runStream(rs, in, 480);
-    const size_t skip = static_cast<size_t>(0.5 * outRate);
-    const size_t len = static_cast<size_t>(outRate);
+    const size_t skip = static_cast<size_t>(0.5 * cfg.outRate);
+    const size_t len = static_cast<size_t>(cfg.outRate);
     CHECK(out.size() / 2 >= skip + len);
     if (out.size() / 2 < skip + len) return 0.0;
     const double level = rms(out.data() + skip * 2, len, 2, 0);
     return 20.0 * std::log10(std::max(level, 1e-30) / (0.5 / std::sqrt(2.0)));
+}
+
+// 기본 설정(taps 64)으로 사인 톤을 inRate -> outRate로 흘린 뒤의 이득 (dB)
+double passGainDb(double inRate, double outRate, double toneHz) {
+    return passGainDb(makeConfig(inRate, outRate, 2), toneHz);
+}
+
+// 엔진·파이프라인과 같은 리샘플러 설정: 탭 수는 세션마다 resamplerTapsFor(inRate, outRate)로 정하고,
+// 나머지(cutoff 0.91, Kaiser beta 8.6, 위상 512)는 MirrorPipeline::configure처럼 기본값을 쓴다
+ResamplerConfig sessionConfig(double inRate, double outRate) {
+    ResamplerConfig cfg = makeConfig(inRate, outRate, 2);
+    cfg.taps = sm::resamplerTapsFor(inRate, outRate);
+    return cfg;
 }
 
 void checkSnrResult(const SnrResult& r, double expectHz) {
@@ -430,6 +444,38 @@ SM_TEST(resampler_downsampling_rejects_above_output_nyquist) {
     CHECK_AT_LEAST(-passGainDb(96000.0, 48000.0, 26000.0), 60.0);
     // 통과 대역 톤은 그대로 (0dB)
     CHECK_NEAR(passGainDb(48000.0, 44100.0, 15000.0), 0.0, 0.01);
+}
+
+SM_TEST(resampler_high_rate_to_48k_with_session_taps) {
+    // (리뷰 DSP-4) 96k·192k·384k 원본을 48k로 내릴 때 엔진·파이프라인처럼 탭 수를 resamplerTapsFor로
+    // 늘리면(128·256·256) 18kHz까지 통과대역이 0.5dB 안이고, 출력 나이퀴스트(24kHz) 위의 톤이 접혀
+    // 들어온 소리(192k: 26kHz -> 22kHz, 384k: 30kHz -> 18kHz)는 -60dB 아래다.
+    // (64탭 고정이면 192k에서 18kHz가 0.5dB 넘게 깎이고 26kHz가 충분히 줄지 않는다)
+    struct Case {
+        double inRate;
+        int expectTaps;
+        double aliasHz;  // 출력 나이퀴스트 위의 시험 톤. 48k로 내리면 48000 - aliasHz로 접힌다
+    };
+    const Case cases[3] = {{96000.0, 128, 26000.0}, {192000.0, 256, 26000.0}, {384000.0, 256, 30000.0}};
+    const double passHz[6] = {1000.0, 5000.0, 10000.0, 15000.0, 17000.0, 18000.0};
+    for (const Case& c : cases) {
+        const ResamplerConfig cfg = sessionConfig(c.inRate, 48000.0);
+        CHECK_EQ(cfg.taps, c.expectTaps);
+        double worstPass = 0.0;  // 통과대역에서 0dB와 가장 많이 다른 값 (dB)
+        for (const double hz : passHz) {
+            const double g = passGainDb(cfg, hz);
+            if (std::fabs(g) > std::fabs(worstPass)) worstPass = g;
+            CHECK_AT_LEAST(g, -0.5);  // 깎이는 양 0.5dB 이하
+            CHECK_AT_LEAST(0.5, g);   // 키우지도 않는다
+        }
+        const double alias = passGainDb(cfg, c.aliasHz);
+        CHECK_AT_LEAST(-alias, 60.0);  // 줄어든 dB
+        std::ostringstream os;
+        os.precision(4);
+        os << "    info resampler " << c.inRate / 1000.0 << "k -> 48k, taps " << cfg.taps << ": passband worst "
+           << worstPass << " dB (to 18kHz), alias " << c.aliasHz / 1000.0 << "kHz " << alias << " dB";
+        std::printf("%s\n", os.str().c_str());
+    }
 }
 
 SM_TEST(resampler_ratio_adjust_changes_consumption) {

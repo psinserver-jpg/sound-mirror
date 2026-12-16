@@ -21,7 +21,7 @@
 //   2. priming 중이면: total - need >= 목표(그리고 이번 render를 채울 만큼 buffered)일 때 시작.
 //      넘는 만큼은 버리고, 5ms 페이드인, 제어기 다시 시작. 아니면 무음
 //   3. pull. 모자라면 underrun: 끝 2ms 페이드아웃, 나머지 0, priming으로
-//   4. 페이드인 -> 볼륨 램프 -> 출력 형식 변환
+//   4. 페이드인 -> 볼륨 램프 -> (다운믹스일 때) 피크 리미터 -> 출력 형식 변환
 //   5. 아직 흐르면 drift.update(pull 뒤 buffered + lag, produced x nominalStep)
 //      (1·2에서 맞췄으면 update 대신 drift.resetFill(pull 뒤 buffered + lag): 배운 비율로 이어 간다)
 //
@@ -44,6 +44,9 @@ constexpr double kRenderChunkMs = 250.0; // render 한 번에 변환하는 최�
 constexpr size_t kMinRenderChunkFrames = 1024;
 constexpr double kMaxRateRatio = 1024.0;  // 리샘플러가 받아들이는 inRate/outRate 범위
 constexpr double kMaxCapacityFrames = 9.0e15;  // double -> size_t 변환이 안전한 범위
+constexpr double kLimiterCeiling = 0.98;    // 다운믹스 피크 리미터 상한 (출력 변환이 자르기 전에 누른다)
+constexpr double kLimiterReleaseSec = 0.080;  // 리미터 이득이 1로 돌아가는 시간 상수
+constexpr double kUnityGainSlack = 1e-6;  // 채널 매핑 행 이득이 1보다 이만큼 커야 리미터를 켠다
 
 // ms -> 프레임 (반올림, 최소 1)
 size_t msToFrames(double ms, double rate) {
@@ -68,6 +71,9 @@ bool MirrorPipeline::configure(const PipelineConfig& cfg) {
     fadeInTotal_ = 0;
     fadeInPos_ = 0;
     finishVolumeRamp();
+    limiterOn_ = false;
+    limiterGain_ = 1.0;
+    limiterRelease_ = 0.0;
 
     if (!validFormat(cfg.input) || !validFormat(cfg.output)) return false;
     if (!finiteNonNegative(cfg.targetBufferMs) || !finiteNonNegative(cfg.maxExtraMs)) return false;
@@ -85,6 +91,9 @@ bool MirrorPipeline::configure(const PipelineConfig& cfg) {
 
     // 입력 채널 -> 출력 채널 (mask 0은 기본 배치로 해석된다)
     mapper_.configure(cfg.input.channels, cfg.input.channelMask, cfg.output.channels, cfg.output.channelMask);
+    // 다운믹스로 한 출력에 더해지는 이득 합이 1을 넘을 때만 리미터를 건다 (identity·업믹스는 그대로)
+    limiterOn_ = static_cast<double>(mapper_.maxRowGain()) > 1.0 + kUnityGainSlack;
+    limiterRelease_ = 1.0 - std::exp(-1.0 / (kLimiterReleaseSec * outRate));
 
     // 리샘플러: 출력 채널 수, capacity = 목표 + 넘침 여유 + 패킷 하나 + taps
     const double taps = static_cast<double>(std::max(cfg.resamplerTaps, 0));
@@ -134,6 +143,7 @@ void MirrorPipeline::reset() {
     fadeInTotal_ = 0;
     fadeInPos_ = 0;
     finishVolumeRamp();
+    limiterGain_ = 1.0;
 }
 
 void MirrorPipeline::setVolume(float linear) {
@@ -262,6 +272,7 @@ void MirrorPipeline::render(void* out, size_t frames, double captureLagFrames) {
         }
         if (got < chunk) std::fill(buf + got * outCh, buf + chunk * outCh, 0.0f);
         applyGains(buf, chunk);
+        if (limiterOn_) applyLimiter(buf, chunk);
         fromFloat(buf, cfg_.output.sampleType, dst, chunk * outCh);
         dst += chunk * outFrameBytes_;
         left -= chunk;
@@ -361,6 +372,28 @@ void MirrorPipeline::applyGains(float* buf, size_t frames) {
         const float gain = static_cast<float>(volume_);
         for (size_t k = i * nch; k < frames * nch; ++k) buf[k] *= gain;
     }
+}
+
+void MirrorPipeline::applyLimiter(float* buf, size_t frames) {
+    const size_t nch = cfg_.output.channels;
+    double g = limiterGain_;
+    for (size_t i = 0; i < frames; ++i) {
+        float* f = buf + i * nch;
+        // 이 프레임의 피크 (NaN은 비교에서 빠진다. 출력 변환이 0으로 바꾼다)
+        double peak = 0.0;
+        for (size_t c = 0; c < nch; ++c) {
+            const double a = std::fabs(static_cast<double>(f[c]));
+            if (a > peak) peak = a;
+        }
+        // 상한을 넘으면 그 프레임부터 바로 누른다 (무한대는 출력 변환이 자르게 두고 이득은 그대로)
+        if (peak * g > kLimiterCeiling && std::isfinite(peak)) g = kLimiterCeiling / peak;
+        if (g < 1.0) {
+            for (size_t c = 0; c < nch; ++c) f[c] = static_cast<float>(static_cast<double>(f[c]) * g);
+        }
+        // 1 쪽으로 천천히 돌아간다
+        g += (1.0 - g) * limiterRelease_;
+    }
+    limiterGain_ = g;
 }
 
 void MirrorPipeline::fadeOutTail(float* buf, size_t produced) const {
