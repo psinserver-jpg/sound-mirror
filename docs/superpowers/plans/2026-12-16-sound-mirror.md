@@ -856,7 +856,7 @@ class TrayIcon { public: bool add(HWND hwnd, UINT callbackMsg, HICON icon, const
       - `smtest e2e --source 0 --target 1 --seconds 8`, `smtest same-device --device 0`, `smtest volume-probe --source 0 --target 1`.
       - 구현 중 바뀐 점: 각 smtest에 `--log e2e-logs\<명령>.log`를 주고 마지막 `if: always()` 단계에서 그 기록을 출력한다. smtest 종료 코드 3은 단계 성공으로 두고 경고를 남긴다(문서 끝 '구현 중 바뀐 점' 3 참고).
   - **`release.yml`**(tags `v*`, `permissions: contents: write`): windows-latest에서 `build-msvc.cmd`, `run_tests.exe`, smoke-test를 돌린 뒤 `gh release create %TAG% build\msvc\SoundMirror.exe --title "SoundMirror %TAG%" --notes-file docs\release-notes.md`(`GH_TOKEN: ${{ github.token }}`).
-    - 구현 중 바뀐 점: 빌드 전에 태그가 `v` + `src/app/version.h`의 `SM_VERSION_STR`과 같고, `docs/release-notes.md` 첫 줄이 `# SoundMirror <태그>`인지 확인한다. 다르면 실패로 끝낸다(BLD-3).
+    - 구현 중 바뀐 점: 빌드 전에 `src/app/version.h`의 버전 매크로 다섯 개가 서로 맞는지(`SM_VERSION_STR` = `SM_VERSION_MAJOR.MINOR.PATCH`, `SM_VERSION_FILE_STR` = `SM_VERSION_STR` + `.0`), 태그가 `v` + `SM_VERSION_STR`과 같은지, `docs/release-notes.md` 첫 줄이 `# SoundMirror <태그>`인지 확인한다. 다르면 실패로 끝낸다(BLD-3, 문서 끝 '구현 중 바뀐 점' 3·6 참고).
   - **`README.md`**(한국어):
     - 무엇인지(한 문단)와 받는 법(Releases → `SoundMirror.exe`).
     - 처음 실행할 때 SmartScreen 안내('추가 정보' → '실행'). 브라우저가 경고하면 '유지'.
@@ -915,15 +915,21 @@ class TrayIcon { public: bool add(HWND hwnd, UINT callbackMsg, HICON icon, const
      - 설정 파일을 읽지 못하면 `SoundMirror.ini.bak`으로 남겨 두고 처음 설정으로 시작한다.
      - 종료 직후 다시 실행하는 경우를 처리한다.
      - 소리를 보내지 않는 채로 트레이에 있을 때 풍선으로 알린다.
-     - 버전 번호를 `src/app/version.h`의 `SM_VERSION_STR`에 둔다.
+     - 버전 번호를 `src/app/version.h`에 둔다. 버전을 바꿀 때는 `SM_VERSION_MAJOR`·`SM_VERSION_MINOR`·`SM_VERSION_PATCH`, `SM_VERSION_STR`, `SM_VERSION_FILE_STR`(= `SM_VERSION_STR` + `.0`) 다섯 줄을 함께 바꾼다. 어긋나면 빌드가 멈춘다(6 참고).
      - 새 문구는 '화면 문구' 표에 반영했다.
    - 시험 도구·CI·문서:
-     - smtest 톤 진폭 (BLD-2): e2e와 volume-probe는 대상 0번 채널의 행 이득 합(`rowGain`)으로 톤 진폭을 정한다. `toneAmp = rowGain > 0 ? min(0.25, 0.5 / rowGain) : 0.25`로 톤을 흘리고, 기대 진폭은 `toneAmp × rowGain`이다. 기대 진폭이 0.5를 넘지 않으니 클리핑이나 리미터에 닿지 않는다. 판정할 수 없어 준비 실패로 끝내는 경우는 `rowGain == 0`뿐이다. 진폭 상한은 출력 채널 가운데 행 이득 합이 가장 큰 행으로 정한다(보통 0번 행과 같다).
+     - smtest 톤 진폭 (BLD-2): e2e와 volume-probe는 원본 모든 채널에 같은 톤을 내고, 채널 매핑의 행 이득 합으로 톤 진폭을 정한다. `row0` = 대상 0번 채널의 행 이득 합, `rowPeak` = 대상 채널 행 이득 합의 최댓값. `toneAmp = rowPeak > 0 ? min(0.25, 0.5 / rowPeak) : 0.25`, e2e의 기대 진폭 = `toneAmp × row0`. 어느 대상 채널도 0.5를 넘지 않아 클리핑이나 리미터에 닿지 않는다. `row0 == 0`이면 e2e는 준비 실패(2), volume-probe는 잴 것이 없어 0으로 끝낸다.
      - smtest DeviceInUse 진단: e2e와 volume-probe에서 엔진이 `Running`에 이르지 못하고 코드가 `DeviceInUse`이면, 엔진을 멈추고 원본 톤이 도는 상태에서 대상에 공유 모드 렌더 스트림(`Activate` → `GetMixFormat` → `Initialize(SHARED, 0, 100ms)` → `Start`)을 따로 열어 단계마다 HRESULT를 출력한다. `AUDCLNT_E_DEVICE_IN_USE`이면 원본 톤을 멈추고 한 번 더 열어 본 뒤 `SKIP` 설명을 출력하고 종료 코드 3(건너뜀)으로 끝낸다. 대상이 열리면 SoundMirror 쪽 문제일 수 있으니 지금처럼 실패(1)다.
      - `ci.yml`: e2e, same-device, volume-probe 단계에 `--log e2e-logs\<명령>.log`를 주고(폴더는 미리 만든다), 마지막 `if: always()` 단계에서 그 기록을 출력한다. smtest 종료 코드 3은 단계 성공으로 두고 `::warning::` 주석을 남긴다. 1, 2는 그대로 실패다.
-     - `release.yml` (BLD-3): 빌드 전에 태그가 `v` + `SM_VERSION_STR`과 같고, `docs/release-notes.md` 첫 줄이 `# SoundMirror <태그>`인지 확인한다. 다르면 실패로 끝낸다.
+     - `release.yml` (BLD-3): 빌드 전에 태그가 `v` + `SM_VERSION_STR`과 같고, `docs/release-notes.md` 첫 줄이 `# SoundMirror <태그>`인지 확인한다. 다르면 실패로 끝낸다. `version.h`의 버전 매크로 다섯 개가 서로 맞는지도 함께 확인한다(6 참고).
      - README·릴리스 노트: 상태 줄 예시와 OBS 싱크 예시(`-45 ms`)를 새 형식으로 바꾸고, 상태 줄 안내 표에 새 문구 2개를 넣었다. SameDevice 안내와 문제 해결은 방향(기본 방향, 바꾼 방향)과 관계없이 읽히게 고쳤다 (SCN-2). 다른 포트에 꽂을 때 (SCN-1), 소리를 보내는 동안의 절전 (ENG-4, SCN-3), 다운믹스 소리 크기 (DSP-2), ` [#xxxx]` 구별, `src/app/version.h` 안내를 더했다.
 4. **해당 없음·반박된 리뷰.**
    - BLD-1(`CHECK(true)`가 MSVC C4127 경고를 낸다): CI의 MSVC `/W4 /WX` 빌드와 109개 테스트가 통과해 해당 없다.
    - SCN-9(README의 OBS 메뉴 이름): 검증에서 반박됐다.
 5. **만들지 않은 것.** ENG-4·SCN-3의 '쉬기' 상태(오래 무음이면 스트림을 멈춰 윈도우 자동 절전을 막지 않게 함)는 만들지 않았다. 대신 README에 소리를 보내는 동안에는 자동 절전이 안 될 수 있으니 녹화가 끝나면 트레이 메뉴에서 `중지`나 `종료`를 누르라고 적었다.
+6. **코드 리뷰 뒤 고친 것.** 3의 적대적 리뷰 다음에 한 코드 리뷰에서 확인된 것이다. 괄호 안은 리뷰 ID다.
+   - 버전 매크로 일치 확인 (APP-R3, TD-R1, X-R1):
+     - exe 버전 리소스의 `FILEVERSION`·`PRODUCTVERSION`은 `SM_VERSION_MAJOR`·`MINOR`·`PATCH`에서, `FileVersion`·`ProductVersion` 문자열은 `SM_VERSION_FILE_STR`에서, 시작 기록과 `release.yml` 확인은 `SM_VERSION_STR`에서 값을 가져온다. 그런데 이 다섯 매크로가 서로 맞는지 보는 곳이 없었고, README와 이 문서는 `SM_VERSION_STR`만 바꾸라고 안내했다. 그대로 따르면 태그 확인은 통과하고 exe 속성의 버전은 예전 값으로 남는다.
+     - `src/app/version.h`의 `#ifndef RC_INVOKED` 블록에 `static_assert` 두 개를 둔다. `SM_VERSION_STR`은 세 숫자 매크로를 문자열로 만들어 `.`으로 이은 값과 같아야 하고, `SM_VERSION_FILE_STR`은 `SM_VERSION_STR ".0"`과 같아야 한다. rc.exe와 windres는 이 블록을 보지 않으므로 `#` 문자열화가 자원 컴파일러에 닿지 않는다. `main_window.cpp`와 `tools/check_win_headers.cpp`가 이 헤더를 include하므로 `make win`, `make check-win-headers`, MSVC 빌드가 어긋나면 멈춘다.
+     - `release.yml` '버전 확인' 단계도 빌드 전에 다섯 매크로를 정규식으로 읽어 같은 두 조건을 확인하고, 다르면 `::error::`를 남기고 실패한다.
+     - README의 '버전' 안내와 이 문서의 버전 안내(Task 11 `release.yml`, 3의 화면 항목과 `release.yml` 항목)를 다섯 줄을 함께 바꾸라는 내용으로 고쳤다.
