@@ -50,7 +50,7 @@ test-asan: $(BUILD)/asan/run_tests
 	./$(BUILD)/asan/run_tests $(FILTER)
 
 # ---- 윈도우용 교차 빌드 ----
-$(BUILD)/win/app.res.o: src/app/app.rc src/app/resource.h src/app/app.manifest src/app/icon.ico
+$(BUILD)/win/app.res.o: src/app/app.rc src/app/resource.h src/app/version.h src/app/app.manifest src/app/icon.ico
 	@mkdir -p $(dir $@)
 	$(WINDRES) -I src/app -O coff src/app/app.rc -o $@
 

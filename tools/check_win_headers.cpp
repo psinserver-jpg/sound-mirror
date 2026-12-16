@@ -2,6 +2,7 @@
 #include "app/main_window.h"
 #include "app/resource.h"
 #include "app/tray_icon.h"
+#include "app/version.h"
 #include "win/autostart.h"
 #include "win/com_ptr.h"
 #include "win/device_notifier.h"

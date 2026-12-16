@@ -170,6 +170,7 @@ jobs:
         if: always()
         shell: cmd
         run: |
+          chcp 65001 >nul
           for %%F in (e2e-logs\*.log) do (
             echo ===== %%F =====
             type "%%F"
