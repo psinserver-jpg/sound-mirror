@@ -44,7 +44,7 @@ struct EngineStatus {
     std::wstring sourceName;  // 지금 쓰는 원본 장치 이름
     std::wstring targetName;
     double latencyMs = 0;     // 대상 쪽 추가 지연 추정
-    uint64_t glitches = 0;    // 시작 후 끊김 누계 (underrun + overflow + discontinuity)
+    uint64_t glitches = 0;    // 시작 후 끊김 누계 (underrun + overflow + discontinuity. 원본이 빠진 뒤의 underrun은 뺀다)
     double driftPpm = 0;
 };
 

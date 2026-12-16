@@ -339,6 +339,7 @@ struct Session {
     // 원본 쪽 단계(캡처 비우기, 캡처 지연, 무음 유지) 실패 (endPeriodOnSourceFailure가 정한다)
     bool sourceFailed = false;    // 페이드아웃 중이 아닐 때 실패해 주기를 끝냈다 (pumpSession이 페이드아웃할지 본다)
     bool sourceGone = false;      // 페이드아웃 중에 실패했다: 이 뒤로는 원본 쪽 단계를 건너뛰고 남은 소리만 쓴다
+    uint64_t underrunsAtGone = 0;  // sourceGone을 켤 때의 모자람 누계 (그 뒤의 모자람은 끊김으로 세지 않는다)
     float appliedVolume = 1.0f;
     UINT32 lastPadding = 0;       // 마지막 주기에서 쓰기 전 padding
     UINT32 lastWritten = 0;       // 마지막 주기에서 쓴 프레임 수
@@ -381,15 +382,27 @@ void writeDeferredLog(const Session& s) {
 
 // 원본 쪽 단계(캡처 비우기, 캡처 지연, 무음 유지)가 실패했을 때 할 일을 정한다. 주기를 끝내야 하면 true.
 // 페이드아웃 중이면 원본이 빠진 것으로 보고(sourceGone) false: 남은 원본 단계를 건너뛰고 대상 쓰기로 간다.
-// 이때 failStep은 건드리지 않는다. 아니면 failStep을 남기고 sourceFailed를 켠다 (pumpSession이 페이드아웃할지 본다).
+// 이때 failStep은 건드리지 않는다. sourceGone을 처음 켤 때 그때까지의 모자람 누계를 적어 둔다 (countedUnderruns).
+// 아니면 failStep을 남기고 sourceFailed를 켠다 (pumpSession이 페이드아웃할지 본다).
 bool endPeriodOnSourceFailure(Session& s, const wchar_t* step) {
     if (s.fadingOut) {
-        s.sourceGone = true;
+        if (!s.sourceGone) {
+            s.sourceGone = true;
+            s.underrunsAtGone = s.pipeline.stats().underruns;  // 원본 쪽 단계라 이번 주기의 render보다 앞이다
+        }
         return false;
     }
     s.failStep = step;
     s.sourceFailed = true;
     return true;
+}
+
+// 끊김으로 세는 모자람 횟수 (상태 줄의 끊김, 끊김 누계, '세션 끝' 기록). st는 s.pipeline.stats()다.
+// 원본이 빠진 뒤(sourceGone)의 모자람은 세지 않는다: 원본이 끊겨 파이프라인에 남은 소리를 다 쓴 것이라 끊김이 아니다
+// (원본이 빠진 뒤 LagGuard에 모자람을 알리지 않는 것과 같은 까닭). 원본이 빠진 페이드아웃은 종료 조건('쓴 양 - 쓰기
+// 전 padding'이 30ms 이상) 때문에 남은 소리보다 많이 써야 끝나므로 이때 모자람이 한 번 난다. 할당·잠금 없음.
+uint64_t countedUnderruns(const Session& s, const PipelineStats& st) {
+    return s.sourceGone ? s.underrunsAtGone : st.underruns;
 }
 
 }  // namespace
@@ -518,6 +531,7 @@ void MirrorEngine::Run::setState(EngineState state, EngineCode code, HRESULT hr,
 
 // 오디오 루프 안에서 상태를 갱신한다. 기다리지 않는다: GUI가 읽는 중이면 다음 주기에 한다.
 // 세션의 첫 갱신 때 Running으로 바꾼다. 문자열은 swap만 하므로 할당·해제가 없다.
+// 끊김의 모자람은 countedUnderruns로 센다 (원본이 빠진 뒤의 모자람은 뺀다).
 void MirrorEngine::Run::publishLevels(Session& s, UINT32 queuedFrames) {
     const PipelineStats st = s.pipeline.stats();
     if (!TryAcquireSRWLockExclusive(&lock_)) return;
@@ -531,7 +545,7 @@ void MirrorEngine::Run::publishLevels(Session& s, UINT32 queuedFrames) {
         s.runningPublished = true;
     }
     status_.latencyMs = st.bufferedMs + static_cast<double>(queuedFrames) * 1000.0 / s.dstRate;
-    status_.glitches = glitchBase_ + st.underruns + st.overflows + st.discontinuities;
+    status_.glitches = glitchBase_ + countedUnderruns(s, st) + st.overflows + st.discontinuities;
     status_.driftPpm = st.driftPpm;
     ReleaseSRWLockExclusive(&lock_);
     if (becameRunning) {
@@ -1136,7 +1150,8 @@ HRESULT MirrorEngine::Run::processPeriod(Session& s) {
 // 시작 순간 큐에 있던 소리가 먼저 재생되므로, 쓴 양만 세면 램프가 재생되기 전에 Stop해서 '퍽' 소리가 날 수 있다.
 // 그래서 '쓴 양 - 쓰기 전 padding'(= 재생된 새 소리)을 본다.
 // 원본 쪽 단계가 실패하면(원본이 빠짐) processPeriod가 원본 단계를 건너뛰고 파이프라인에 남은 소리로 램프를 쓴다.
-// 소리가 모자라면 underrun의 2ms 꼬리 페이드 뒤 무음이 된다. 대상 쪽 단계가 실패하면(대상이 빠짐 등) 바로 돌아온다.
+// 소리가 모자라면 underrun의 2ms 꼬리 페이드 뒤 무음이 된다 (이 모자람은 끊김으로 세지 않는다. countedUnderruns 참고).
+// 대상 쪽 단계가 실패하면(대상이 빠짐 등) 바로 돌아온다.
 void MirrorEngine::Run::fadeOut(Session& s) {
     if (!s.pipeline.stats().flowing) return;  // 소리가 나가고 있지 않으면 큐에는 무음뿐이다
     s.fadingOut = true;
@@ -1168,7 +1183,8 @@ void MirrorEngine::Run::fadeOut(Session& s) {
 void MirrorEngine::Run::closeSession(const RouteDecision& d, Session& s, const SessionOutcome& outcome) {
     s.stopStreams();
     const PipelineStats st = s.pipeline.stats();
-    glitchBase_ += st.underruns + st.overflows + st.discontinuities;
+    const uint64_t underruns = countedUnderruns(s, st);  // 원본이 빠진 뒤의 모자람은 뺀다
+    glitchBase_ += underruns + st.overflows + st.discontinuities;
     const double seconds = qpcSeconds(qpcCounter() - s.startCounter, s.qpcFreq);
 
     unsigned repeats = 0;  // 0이 아니면 같은 실패가 이어진 횟수 (이번 포함)
@@ -1206,11 +1222,16 @@ void MirrorEngine::Run::closeSession(const RouteDecision& d, Session& s, const S
         case SessionEnd::RouteChanged: reason = L"장치 경로 바뀜"; break;
         case SessionEnd::Failed: reason = L"오류"; break;
     }
+    // 진단용: 원본이 빠진 뒤 세지 않은 모자람 (underrunsAtGone은 같은 누계의 앞선 값이라 st.underruns보다 크지 않다)
+    std::wstring goneNote;
+    if (st.underruns > underruns) {
+        goneNote = L", 원본이 빠진 뒤 모자람 " + std::to_wstring(st.underruns - underruns) + L"회는 세지 않음";
+    }
     std::wstring repeatNote;
     if (repeats > 0) repeatNote = L", 같은 실패가 " + std::to_wstring(repeats) + L"번 이어짐";
-    logLine(L"엔진: 세션 끝 (%ls) - %.1f초, 모자람 %u회, 넘침 %u회, 불연속 %u회, 보정 %.1f ppm%ls", reason, seconds,
-            static_cast<unsigned>(st.underruns), static_cast<unsigned>(st.overflows),
-            static_cast<unsigned>(st.discontinuities), st.driftPpm, repeatNote.c_str());
+    logLine(L"엔진: 세션 끝 (%ls) - %.1f초, 모자람 %u회, 넘침 %u회, 불연속 %u회, 보정 %.1f ppm%ls%ls", reason, seconds,
+            static_cast<unsigned>(underruns), static_cast<unsigned>(st.overflows),
+            static_cast<unsigned>(st.discontinuities), st.driftPpm, goneNote.c_str(), repeatNote.c_str());
     const double msPerFrame = 1000.0 / s.srcRate;
     if (s.lagSamples > 0) {
         logLine(L"엔진: 캡처 지연 측정 %u회, 범위 %.2f ~ %.2f ms", s.lagSamples, s.lagRawMin * msPerFrame,
