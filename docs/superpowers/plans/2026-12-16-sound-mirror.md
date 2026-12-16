@@ -102,7 +102,7 @@
 | 엔진 NoDefaultDevice | `윈도우 기본 출력 장치가 없어요.` |
 | 엔진 SameDevice (원본 고정) | `원본과 보낼 장치가 같아요. 서로 다른 장치를 골라 주세요.` |
 | 엔진 SameDevice (원본 = 윈도우 기본 출력 장치 따라가기) | `윈도우 소리 출력이 보낼 장치와 같아졌어요. 윈도우 소리 출력을 다른 장치로 바꾸면 자동으로 다시 시작해요.` |
-| 같은 이름 장치 다시 고르기 | `같은 이름의 장치가 다른 곳에 연결돼 있어요. 목록에서 다시 골라 주세요.` · 저장된 장치 ID는 없고 이름이 같은 장치가 있지만 하나로 정할 수 없을 때. 이름(앞의 `2- ` 같은 접두어는 무시)이 같은 활성 장치가 하나뿐이면 그 장치로 저절로 다시 연결한다 |
+| 같은 이름 장치 다시 고르기 | `같은 이름의 장치가 다른 곳에 연결돼 있어요. 목록에서 다시 골라 주세요.` · 엔진 TargetMissing·SourceMissing(원본은 고정일 때만)인데 옮겨 꽂은 그 장치일 수 있는 같은 이름 장치가 연결돼 있어 하나로 정하지 못했을 때 엔진 메시지 대신 보인다. 이름은 앞의 `2- ` 같은 접두어를 무시하고 비교한다. 저장된 장치를 연결된 채로 본 적이 있으면(peers에 저장된 ID가 있으면) 쌍둥이(저장된 장치와 같은 이름으로 함께 연결돼 있던 장치, peers)와 다른 칸에 직접 고른 장치는 세지 않는다. 남은 장치가 하나뿐이고 다른 칸 장치가 아니면 그 장치로 저절로 다시 연결한다. 본 적이 없으면 저절로 바꾸지 않고, 다른 칸에 직접 고른 장치 말고 같은 이름 장치를 모두 센다. 쌍둥이만 연결돼 있으면 엔진 메시지(TargetMissing·SourceMissing)가 그대로 보인다 (문서 끝 '구현 중 바뀐 점' 6 참고) |
 | 엔진 DeviceChanged | `장치가 바뀌어서 다시 연결하는 중…` |
 | 엔진 DeviceInUse | `다른 프로그램이 장치를 독점하고 있어요. 잠시 후 다시 시도해요.` |
 | 엔진 AudioServiceDown | `윈도우 오디오 서비스가 꺼져 있어요. 잠시 후 다시 시도해요.` |
@@ -444,7 +444,7 @@ class MirrorPipeline { public:
 - **pushCapture(data, n, silent):**
   - `maxPacketFrames` 단위로 나눠 처리한다. `silent`이면 0으로 채운다.
   - 자리가 모자라면(`buffered + n > capacity`) 가장 오래된 것부터 버려 자리를 만든다. 이때는 세지 않는다. 넘침은 render에서 센다.
-- **render(out, n, lag):** (구현은 맞추는 기준과 제어기를 다시 시작하는 방법이 다르다. 문서 끝 '구현 중 바뀐 점' 1·2 참고)
+- **render(out, n, lag):** (구현은 맞추는 기준과 제어기를 다시 시작하는 방법이 다르다. 문서 끝 '구현 중 바뀐 점' 1·2 참고. 또 5ms 페이드인을 시작할 때(흐름 시작, 넘침, 다시 맞추기) 리미터 이득도 1로 되돌린다. '구현 중 바뀐 점' 6 참고)
   1. **흐르는 중이면 먼저 확인한다.**
      - `buffered > targetFrames + maxExtraFrames`이면:
        - `overflows++`
@@ -677,7 +677,7 @@ class MirrorEngine { public:
   5. **루프:** stop, wake, render 세 이벤트를 `WaitForMultipleObjects`로 2000ms까지 기다린다.
      - 시간 초과 → `TargetTimeout`으로 끝낸다.
      - wake → 다시 `decideRoute`를 돌려 경로가 달라졌으면 오류 없이 끝낸다.
-     - stop → 볼륨을 0으로 내리고, 최대 100ms 동안 렌더를 계속해 30ms 이상 써서 페이드아웃한 뒤 끝낸다.
+     - stop → 볼륨을 0으로 내리고, 최대 100ms 동안 렌더를 계속해 30ms 이상 써서 페이드아웃한 뒤 끝낸다. (구현은 경로가 바뀔 때와 원본이 빠져 끝낼 때도 페이드아웃한다. 문서 끝 '구현 중 바뀐 점' 3·6 참고)
      - render 이벤트:
        1. **캡처 비우기:** `GetNextPacketSize` → `GetBuffer(&data, &n, &flags, nullptr, &qpc)` → `pushCapture(data, n, flags & SILENT)` → `ReleaseBuffer`를 반복한다.
           - DISCONTINUITY 플래그는 세션의 첫 패킷이 아닐 때만 `noteDiscontinuity`.
@@ -691,11 +691,11 @@ class MirrorEngine { public:
           - `padding = GetCurrentPadding`. 첫 이벤트가 아닌데 `padding == 0`이면 장치가 굶은 것이므로 `noteDiscontinuity()`.
           - `n = framesToWrite(renderTargetFrames, padding, bufferFrames)` → `GetBuffer` → `render(buf, n, lag)` → `ReleaseBuffer(n, 0)`.
        5. **상태:** 스냅샷을 `TryAcquireSRWLockExclusive`로 갱신한다(못 잡으면 다음 주기에).
-     - 어느 호출이든 실패하면 그 `HRESULT`로 끝낸다.
+     - 어느 호출이든 실패하면 그 `HRESULT`로 끝낸다. (구현은 원본 쪽이 장치 없음 오류로 실패하고 대상이 살아 있으면 페이드아웃한 뒤 같은 `HRESULT`로 끝낸다. 페이드아웃 중의 원본 실패는 원본 단계를 건너뛰고 이어 간다. 문서 끝 '구현 중 바뀐 점' 6 참고)
   6. **정리:** 모두 `Stop`하고 Release한다. 끊김 누계는 세션이 끝나도 유지한다.
 - **상태 계산:**
   - `latencyMs = stats.bufferedMs + (padding + n)/dstRate×1000`
-  - `glitches = underruns + overflows + discontinuities`(누계)
+  - `glitches = underruns + overflows + discontinuities`(누계) (구현은 원본이 빠진 페이드아웃에서 원본이 빠진 뒤에 난 underrun을 세지 않는다. 문서 끝 '구현 중 바뀐 점' 6 참고)
   - `driftPpm = stats.driftPpm`
   - 이름은 `deviceFriendlyName`.
 
@@ -897,8 +897,8 @@ class TrayIcon { public: bool add(HWND hwnd, UINT callbackMsg, HICON icon, const
 3. **적대적 리뷰(Task 12 Step 2) 뒤 고친 것.** 괄호 안은 리뷰 ID다. ID가 없는 항목은 이 문서를 고칠 때 ID를 전달받지 못한 것이다.
    - 엔진(`src/win`):
      - 세션 중 장치 알림이 오면 오디오 스레드에서 장치 전체를 열거하지 않고, 원본·대상 장치 상태와 기본 장치 ID만 확인한다. 입력(캡처) 장치 알림은 무시한다.
-     - 경로가 바뀔 때도 페이드아웃한다.
-     - 같은 실패로 다시 시도할 때 남기는 기록을 줄인다.
+     - 경로가 바뀔 때도 페이드아웃한다. 원본 장치를 뽑을 때의 페이드아웃은 6 참고.
+     - 같은 실패로 다시 시도할 때 남기는 기록을 줄인다. 조용한 재시도의 열기 기록은 6 참고.
    - 엔진·시뮬레이터 공통 `LagGuard`와 리샘플러 탭 수 (DSP-1, ENG-5, DSP-4):
      - 세션마다 처음 1초(첫 측정부터)는 lag를 재기만 하고 0을 쓴다. 범위 검사는 이때도 한다. 그동안의 끊김은 lag 탓이 아니므로 세지 않는다.
      - lag 상한은 `목표 버퍼 − 2ms`다. 상한을 넘거나, 측정 기간이 지나 lag를 쓰는 동안 10초 안에 끊김이 두 번 나면 그 세션은 lag 0으로 돈다.
@@ -911,8 +911,8 @@ class TrayIcon { public: bool add(HWND hwnd, UINT callbackMsg, HICON icon, const
    - 화면(`src/app`):
      - 상태 줄 지연을 ms 정수로 보인다(`동작 중 · 지연 약 45ms · 끊김 0회`).
      - 원본이 윈도우 기본 출력 장치를 따라갈 때의 SameDevice 문구를 따로 둔다 (SCN-2).
-     - 이름이 같은 장치는 목록에서 ` [#xxxx]`로 구별한다. 장치 ID가 바뀌어도 이름이 같은 활성 장치가 하나뿐이면 그 장치로 다시 연결하고, 아니면 목록에서 다시 고르라고 알린다 (SCN-1).
-     - 설정 파일을 읽지 못하면 `SoundMirror.ini.bak`으로 남겨 두고 처음 설정으로 시작한다.
+     - 이름이 같은 장치는 목록에서 ` [#xxxx]`로 구별한다. 장치 ID가 바뀌어도 이름이 같고 저장된 장치와 함께 연결된 적이 없는 활성 장치가 하나뿐이면 그 장치로 다시 연결하고, 아니면 목록에서 다시 고르라고 알린다 (SCN-1). 함께 연결된 적이 있는지는 peers로 판단한다(6 참고).
+     - 설정 파일을 읽지 못하면 `SoundMirror.ini.bak`(이미 있으면 덮어쓰지 않고 `SoundMirror.ini.YYYYMMDD-HHMMSS.bak`)으로 남겨 두고 처음 설정으로 시작한다(6 참고).
      - 종료 직후 다시 실행하는 경우를 처리한다.
      - 소리를 보내지 않는 채로 트레이에 있을 때 풍선으로 알린다.
      - 버전 번호를 `src/app/version.h`에 둔다. 버전을 바꿀 때는 `SM_VERSION_MAJOR`·`SM_VERSION_MINOR`·`SM_VERSION_PATCH`, `SM_VERSION_STR`, `SM_VERSION_FILE_STR`(= `SM_VERSION_STR` + `.0`) 다섯 줄을 함께 바꾼다. 어긋나면 빌드가 멈춘다(6 참고).
@@ -933,3 +933,29 @@ class TrayIcon { public: bool add(HWND hwnd, UINT callbackMsg, HICON icon, const
      - `src/app/version.h`의 `#ifndef RC_INVOKED` 블록에 `static_assert` 두 개를 둔다. `SM_VERSION_STR`은 세 숫자 매크로를 문자열로 만들어 `.`으로 이은 값과 같아야 하고, `SM_VERSION_FILE_STR`은 `SM_VERSION_STR ".0"`과 같아야 한다. rc.exe와 windres는 이 블록을 보지 않으므로 `#` 문자열화가 자원 컴파일러에 닿지 않는다. `main_window.cpp`와 `tools/check_win_headers.cpp`가 이 헤더를 include하므로 `make win`, `make check-win-headers`, MSVC 빌드가 어긋나면 멈춘다.
      - `release.yml` '버전 확인' 단계도 빌드 전에 다섯 매크로를 정규식으로 읽어 같은 두 조건을 확인하고, 다르면 `::error::`를 남기고 실패한다.
      - README의 '버전' 안내와 이 문서의 버전 안내(Task 11 `release.yml`, 3의 화면 항목과 `release.yml` 항목)를 다섯 줄을 함께 바꾸라는 내용으로 고쳤다.
+   - 원본 장치를 뽑을 때도 페이드아웃 (ENG-R3):
+     - 전에는 장치 변경 알림(wake)이 먼저 오면 페이드아웃이 죽은 원본의 `GetNextPacketSize`에서 먼저 실패해 램프를 한 프레임도 쓰지 못했다. 렌더 이벤트가 먼저 오면 원본 단계에서 바로 오류로 끝났다. 어느 쪽이든 `Stop`이 사용자 볼륨으로 써 둔 대상 큐를 중간에서 끊어 녹화에 '틱' 소리가 남았다.
+     - 이제 페이드아웃 중에 원본 쪽 단계(캡처 비우기, 캡처 지연, 무음 유지)가 실패하면 원본이 빠진 것으로 본다(`sourceGone`). 원본 단계를 건너뛰고(lag 0) 파이프라인에 남은 소리로 20ms 램프를 쓴다. 소리가 모자라면 underrun의 2ms 꼬리 페이드 뒤 무음이 된다.
+     - 페이드아웃 중이 아닐 때 원본 쪽 단계가 장치 없음 오류로 실패하고 대상이 아직 활성(`GetState`)이면, 페이드아웃한 뒤 같은 오류(`HRESULT`, 단계)로 끝낸다. 실패한 주기에 건너뛴 대상 쓰기는 페이드아웃이 곧바로 한다(렌더 이벤트를 다시 켠다). 렌더 목표가 장치 주기의 2배보다 작으면 한 주기를 건너뛰는 동안 대상이 굶기 때문이다. 대상 쪽 실패는 지금처럼 바로 끝낸다.
+   - 원본이 빠진 페이드아웃의 끊김 집계 (ENG-N1):
+     - 페이드아웃은 '쓴 양 - 쓰기 전 padding'이 30ms 이상이 되어야 끝난다. 그래서 원본이 빠진 페이드아웃은 남은 소리보다 많이 써야 하고, render에서 모자람이 반드시 한 번 난다(시뮬레이션의 모든 조합에서 정확히 1회). 이 값이 끊김 누계에 더해져 장치를 다시 꽂으면 상태 줄이 '끊김 1회'로 보였다. 녹화에는 들리지 않는데도 README 안내를 따라 지연을 늘리게 될 수 있었다.
+     - 그래서 `Session`에 `underrunsAtGone`을 둔다. 페이드아웃 중 원본 쪽 단계가 처음 실패해 `sourceGone`을 켤 때 그때의 모자람 누계를 적는다. 상태 줄의 끊김, 끝난 세션들의 끊김 누계, '세션 끝' 기록의 모자람은 `sourceGone`이면 이 값을, 아니면 파이프라인 누계를 쓴다(`countedUnderruns`). 원본이 빠진 뒤의 모자람은 원본이 끊겨 남은 소리를 다 쓴 것이라 끊김이 아니다. 원본이 빠진 뒤 `LagGuard`에 모자람을 알리지 않는 것과 같은 까닭이다. 진단을 위해 '세션 끝' 기록에는 `, 원본이 빠진 뒤 모자람 N회는 세지 않음`을 덧붙인다.
+     - 한계: wake가 먼저 왔는데 윈도우가 원본 스트림을 늦게 무효화하면 `sourceGone`이 켜지기 전에 난 모자람은 그대로 센다. 실제 장치에서 확인하지 못했다.
+   - 조용한 재시도의 열기 기록 (ENG-R1, ENG-R2):
+     - 조용한 재시도로 연 세션이 `Running`이 되면 그 주기 직후에 미뤄 둔 세션 열기 기록을 한 번 남긴다 (ENG-R1). 전에는 세션이 끝날 때에야 남겼다. 그래서 회복해 도는 동안 장치 ID, 형식, 주기, 목표 버퍼, 탭 수, lag 상한이 기록에 없었고, 강제 종료되면 끝내 남지 않았다. 오디오 루프 안에서 기록을 쓰는 예외다. 다만 세션마다 한 번이고, 그때 파이프라인은 보통 아직 priming이라 무음을 낸다.
+     - 경로를 기다리거나 장치 열거자를 만들지 못한 뒤의 첫 시도는 조용한 재시도로 보지 않는다 (ENG-R2). 전에는 '실패 → 대기 중 대상을 뽑았다 꽂음 → 같은 실패'이면 그 시도의 열기 기록, 세션 끝, 오류 줄이 모두 생략돼 기록이 0줄이었다.
+   - 리미터 이득을 1에서 다시 시작 (CORE-R1, CORE-N1):
+     - 다운믹스 피크 리미터 이득은 `configure`·`reset`에 더해, 5ms 페이드인을 시작할 때(`startFadeIn`: 흐름 시작, 넘침, 다시 맞추기) 1로 되돌린다. 페이드인은 늘 끊긴 뒤 새로 시작하는 소리라 그 전 이득을 이어 갈 까닭이 없다. 리미터 공격은 프레임 단위로 바로 걸리므로 1에서 시작해도 상한 0.98을 넘지 않는다.
+     - 까닭: priming 동안에는 render가 무음을 쓰고 바로 끝나 리미터가 돌지 않는다. 엔진은 `reset()`을 부르지 않으므로, 다운믹스에서 큰 소리, 패킷 끊김, 작은 소리 순으로 오면 underrun 때 눌린 이득이 그대로 남아 다시 시작한 소리가 처음 수백 ms 동안 작게 나갔다(0.9 톤 뒤 0.1 톤으로 재면 페이드인 직후 0.61배, 300ms 뒤 0.99배). 처음 고칠 때(CORE-R1)는 priming에서 흐름을 시작할 때만 1로 되돌렸다. 그런데 render 스레드가 멈춰 대상 장치가 굶으면 엔진이 `noteDiscontinuity`를 부르고, 파이프라인은 흐르는 채로 다시 맞추기(또는 넘침) 경로에서 목표까지 버리고 페이드인한다. 멈춘 동안에는 리미터가 돌지 않아 눌린 이득이 그대로 이어졌다(CORE-N1). 그래서 1로 되돌리는 일을 `startFadeIn()`으로 옮겼다.
+     - 회귀 테스트: `pipeline_downmix_limiter_restarts_at_unity_after_underrun`, `pipeline_downmix_limiter_restarts_at_unity_after_resync`, `pipeline_downmix_limiter_restarts_at_unity_after_overflow`. 페이드인 직후 이득이 ±0.5% 안인지 본다.
+     - 다시 맞추기 요청이 와도 쌓인 양이 목표 + 5ms 이하면 버리지 않으므로 이득을 이어 간다. 이때는 소리가 끊기지 않고 이어지므로 리미터의 정상 동작으로 본다.
+   - 테스트 정리 (CORE-R2): `pipeline_biased_lag_underruns_without_guard`의 `CHECK(!r.lagOff)`는 안전장치를 끈 시뮬레이션에서 늘 참이었다. 그래서 bias 10ms가 raw lag에 실렸는지 보도록 바꿨다(`minRawLagMs >= 9`, 실측 10.02..20.98ms, bias 0이면 0.02ms).
+   - 같은 이름 장치를 옮겨 꽂은 장치로 오인하지 않기 (APP-R1, APP-N1, APP-N2):
+     - 문제: 이름만으로는 다른 포트에 옮겨 꽂은 장치와 같은 모델 쌍둥이(USB 동글 둘, 모니터 HDMI 오디오 둘, 캡쳐보드 EDID 패스스루)를 구별할 수 없다.
+     - 그래서 고른 장치(대상, 고정 원본)마다 peers를 기억한다. 설정 키는 `TargetPeers`·`SourcePeers`이고, ID를 `|`로 잇고 최대 32개(`kMaxDevicePeers`)를 둔다. peers = 저장된 장치 자신의 ID(연결된 채로 본 적 있음 표시) + 저장된 장치와 동시에 연결돼 있었고 그때 정규화한 이름이 같았던 장치(쌍둥이) ID. 판단 로직(`normalizeDeviceName` 포함)은 `core/device_match`에 두어 호스트에서 테스트한다.
+     - 장치 목록을 읽을 때마다 `notePeers(…, savedName)`로 고친다. 기준 이름은 저장된 장치가 연결돼 있으면 지금 이름, 아니면 저장된 이름이다. 쌍둥이로 기록된 장치가 지금 다른 이름으로 연결돼 있으면 뺀다(저장된 장치가 빠져 있어도). 저장된 장치가 연결돼 있으면 그 ID와 기준 이름과 같은 장치만 더한다. 한도를 넘으면 저장된 장치와 지금 연결된 장치를 남기고 오래된 것부터 버린다.
+     - 저장된 ID가 목록에 없을 때는 `findMovedDevice`가 다음을 모두 만족하는 장치로만 다시 연결한다: 저장된 ID가 peers에 있다(본 적 있음), 정규화한 이름이 같다, peers에 없다, 그런 활성 장치가 정확히 하나다, 다른 칸 장치가 아니다. 본 적이 없으면(설정 파일을 직접 고친 경우, 연결 안 된 장치를 고른 경우 등) 바꾸지 않고, 상태 줄 안내(`sameNameDeviceElsewhere`)는 같은 이름 장치를 모두 센다. 본 적이 있으면 상태 줄 안내도 쌍둥이를 세지 않으므로, 쌍둥이만 연결돼 있으면 엔진 메시지(TargetMissing·SourceMissing)가 보인다.
+     - 옮겨 꽂은 장치로 다시 연결할 때는 `notePeersAfterMove`로 옛 ID를 빼고 새 ID 기준으로 기록한다. 쌍둥이 기록은 그대로 둔다. 그래서 원래 포트로 되돌리면 옛 ID로 다시 찾는다.
+     - 사용자가 직접 고르면 peers를 지금 목록으로 새로 잡는다(`peersFromActive`: 연결돼 있으면 [그 ID, 함께 연결된 같은 이름 장치], 아니면 빈 목록). 기본 장치 따라가기로 바꾸면 `sourcePeers`를 비운다.
+     - 처음(APP-R1)에는 peers에 '저장된 장치와 동시에 연결돼 있던 모든 장치 ID'를 두었다. 이름이 다른 장치까지 넣으면 두 문제가 생겼다. 첫째, 블루투스 재페어링·USB 포트별 새 ID·가상 장치처럼 이름이 다른 ID가 쌓이면 가장 먼저 기록된 쌍둥이가 한도(32)에 밀려났고, 그 직후 저장된 장치를 뽑으면 쌍둥이로 다시 연결됐다(APP-N1). 둘째, 그래픽카드 HDMI 출력처럼 ID는 그대로이고 이름이 연결된 디스플레이를 따르는 엔드포인트가 다른 모니터 이름일 때 함께 기록돼, 나중에 캡쳐보드를 그 출력으로 옮겨도 다시 연결하지도, 상태 줄로 안내하지도 못했다(APP-N2). 그래서 지금의 뜻으로 바꿨다. 설정 키와 형식은 그대로다(배포한 적 없는 키라 뜻만 바꿨다).
+   - 읽지 못한 설정 보관이 있던 .bak을 덮어쓰지 않기 (APP-R2): 읽지 못한 설정을 보관할 때 `SoundMirror.ini.bak`이 이미 있으면 덮어쓰지 않고 `SoundMirror.ini.YYYYMMDD-HHMMSS.bak`(지역 시각)로 복사한다. 복사에 성공해야 보관이 끝난다. 실패하면 그 저장을 건너뛰고 다음 저장 때 다시 한다(그사이 원본 설정 파일이 없어졌으면 보관하지 않고 저장한다).
