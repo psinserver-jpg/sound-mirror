@@ -20,4 +20,10 @@ std::wstring makeAutostartCommand(const std::wstring& exePath);
 // 앞쪽 공백은 무시한다. 빈 문자열이면 빈 문자열.
 std::wstring extractExePath(const std::wstring& commandLine);
 
+// 시각을 붙인 설정 파일 보관 경로: iniPath + ".YYYYMMDD-HHMMSS.bak" (연도는 4자리, 나머지는 2자리로 앞을 0으로 채운다.
+// 자릿수보다 큰 값은 자르지 않는다). 예: "C:\SM\SoundMirror.ini", 2026-12-17 09:05:07
+//   -> "C:\SM\SoundMirror.ini.20261217-090507.bak"
+std::wstring timestampedBackupPath(const std::wstring& iniPath, unsigned year, unsigned month, unsigned day,
+                                   unsigned hour, unsigned minute, unsigned second);
+
 }  // namespace sm

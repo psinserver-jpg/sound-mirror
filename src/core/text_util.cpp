@@ -53,6 +53,13 @@ bool isSpace(wchar_t c) { return c == L' ' || c == L'\t' || c == L'\r' || c == L
 
 wchar_t asciiLower(wchar_t c) { return (c >= L'A' && c <= L'Z') ? static_cast<wchar_t>(c - L'A' + L'a') : c; }
 
+// 10진수 문자열. width보다 짧으면 앞을 0으로 채우고, 길면 그대로 둔다
+std::wstring zeroPadded(unsigned value, size_t width) {
+    const std::wstring digits = std::to_wstring(value);
+    if (digits.size() >= width) return digits;
+    return std::wstring(width - digits.size(), L'0') + digits;
+}
+
 }  // namespace
 
 std::string toUtf8(const std::wstring& w) {
@@ -165,6 +172,12 @@ std::wstring extractExePath(const std::wstring& commandLine) {
     size_t end = i;
     while (end < n && !isSpace(commandLine[end])) ++end;
     return commandLine.substr(i, end - i);
+}
+
+std::wstring timestampedBackupPath(const std::wstring& iniPath, unsigned year, unsigned month, unsigned day,
+                                   unsigned hour, unsigned minute, unsigned second) {
+    return iniPath + L"." + zeroPadded(year, 4) + zeroPadded(month, 2) + zeroPadded(day, 2) + L"-" +
+           zeroPadded(hour, 2) + zeroPadded(minute, 2) + zeroPadded(second, 2) + L".bak";
 }
 
 }  // namespace sm

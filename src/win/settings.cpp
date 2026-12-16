@@ -7,6 +7,7 @@
 #include <string>
 #include <utility>
 
+#include "core/device_match.h"
 #include "core/ini_file.h"
 #include "core/text_util.h"
 #include "win/log.h"
@@ -124,8 +125,10 @@ AppSettings loadSettings(const std::wstring& iniPath, bool* readFailed) {
     s.followDefaultSource = ini.getBool(kSection, "FollowDefaultSource", s.followDefaultSource);
     s.sourceId = fromUtf8(ini.get(kSection, "SourceId", ""));
     s.sourceName = fromUtf8(ini.get(kSection, "SourceName", ""));
+    s.sourcePeers = splitDeviceIds(fromUtf8(ini.get(kSection, "SourcePeers", "")));
     s.targetId = fromUtf8(ini.get(kSection, "TargetId", ""));
     s.targetName = fromUtf8(ini.get(kSection, "TargetName", ""));
+    s.targetPeers = splitDeviceIds(fromUtf8(ini.get(kSection, "TargetPeers", "")));
     s.volumePercent = std::clamp(ini.getInt(kSection, "Volume", s.volumePercent), 0, 100);
     s.latency = static_cast<LatencyMode>(
         std::clamp(ini.getInt(kSection, "Latency", static_cast<int>(s.latency)), kMinLatency, kMaxLatency));
@@ -144,8 +147,10 @@ bool saveSettings(const std::wstring& iniPath, const AppSettings& s) {
     ini.setBool(kSection, "FollowDefaultSource", s.followDefaultSource);
     ini.set(kSection, "SourceId", toUtf8(s.sourceId));
     ini.set(kSection, "SourceName", toUtf8(s.sourceName));
+    ini.set(kSection, "SourcePeers", toUtf8(joinDeviceIds(s.sourcePeers)));
     ini.set(kSection, "TargetId", toUtf8(s.targetId));
     ini.set(kSection, "TargetName", toUtf8(s.targetName));
+    ini.set(kSection, "TargetPeers", toUtf8(joinDeviceIds(s.targetPeers)));
     ini.setInt(kSection, "Volume", std::clamp(s.volumePercent, 0, 100));
     ini.setInt(kSection, "Latency", std::clamp(static_cast<int>(s.latency), kMinLatency, kMaxLatency));
     ini.setBool(kSection, "StartOnLaunch", s.startOnLaunch);

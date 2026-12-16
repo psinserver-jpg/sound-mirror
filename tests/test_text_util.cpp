@@ -130,6 +130,20 @@ SM_TEST(autostart_extract_path) {
     CHECK_EQ(sm::extractExePath(L"\"\" --tray"), std::wstring());
 }
 
+SM_TEST(text_timestamped_backup_path) {
+    // ini 경로 + ".YYYYMMDD-HHMMSS.bak", 2자리 값은 앞을 0으로 채운다
+    CHECK_EQ(sm::timestampedBackupPath(L"C:\\게임 폴더\\SoundMirror.ini", 2026, 12, 17, 9, 5, 7),
+             std::wstring(L"C:\\게임 폴더\\SoundMirror.ini.20261217-090507.bak"));
+    CHECK_EQ(sm::timestampedBackupPath(L"SoundMirror.ini", 2027, 1, 2, 23, 59, 59),
+             std::wstring(L"SoundMirror.ini.20270102-235959.bak"));
+    CHECK_EQ(sm::timestampedBackupPath(L"a.ini", 2026, 10, 31, 0, 0, 0), std::wstring(L"a.ini.20261031-000000.bak"));
+    // 연도도 4자리로 채우고, 자릿수보다 큰 값은 자르지 않는다
+    CHECK_EQ(sm::timestampedBackupPath(L"a.ini", 999, 1, 1, 1, 1, 1), std::wstring(L"a.ini.09990101-010101.bak"));
+    CHECK_EQ(sm::timestampedBackupPath(L"a.ini", 12345, 1, 1, 100, 1, 1), std::wstring(L"a.ini.123450101-1000101.bak"));
+    // 경로가 비어도 붙이기만 한다
+    CHECK_EQ(sm::timestampedBackupPath(L"", 2026, 1, 1, 0, 0, 0), std::wstring(L".20260101-000000.bak"));
+}
+
 SM_TEST(text_equals_ignore_case_ascii_only) {
     CHECK(sm::equalsIgnoreCase(L"", L""));
     CHECK(sm::equalsIgnoreCase(L"{0.0.0.00000000}.{ABCDEF}", L"{0.0.0.00000000}.{abcdef}"));

@@ -21,6 +21,7 @@
 #include "app/resource.h"
 #include "app/tray_icon.h"
 #include "app/version.h"
+#include "core/device_match.h"
 #include "core/latency.h"
 #include "core/text_util.h"
 #include "win/autostart.h"
@@ -119,37 +120,7 @@ struct ComboItem {
 constexpr std::size_t kNoItem = static_cast<std::size_t>(-1);
 
 // ---- 장치 이름 ----
-
-// 장치 이름에서 윈도우가 같은 종류의 장치를 구별하려고 붙이는 번호를 뗀다 (순수 함수).
-// 같은 장치를 다른 USB 포트나 그래픽카드의 다른 HDMI 출력에 꽂으면 엔드포인트 ID가 바뀌고 이 번호도
-// 생기거나 바뀔 수 있어서, 저장된 장치를 이름으로 다시 찾을 때 쓴다. 비교는 대소문자 무시(ASCII)로 한다.
-// '(' 바로 뒤의 "숫자- "(숫자 1개 이상, '-', 공백 1개)만 지운다. '('마다 본다.
-//   "스피커(2- USB Audio Device)"     -> "스피커(USB Audio Device)"
-//   "Speakers (12- USB Audio Device)" -> "Speakers (USB Audio Device)"  (두 자리 번호)
-//   "헤드폰 (3- Realtek(R) Audio)"    -> "헤드폰 (Realtek(R) Audio)"    (안쪽 "(R)"은 번호가 아니다)
-//   "스피커(USB Audio Device)"        -> 그대로 (번호 없음)
-//   "스피커(2-USB Audio Device)"      -> 그대로 ('-' 뒤에 공백이 없으면 장치 이름의 일부로 본다)
-//   "스피커(- USB)", "스피커(2 USB)"   -> 그대로 (숫자나 '-'가 없다)
-//   "2- 스피커", "스피커 2- USB"      -> 그대로 ('(' 바로 뒤가 아니다)
-//   "스피커(2- "                       -> "스피커("  (끝에서 잘린 이름)
-//   ""                                 -> ""
-std::wstring normalizeDeviceName(const std::wstring& name) {
-    std::wstring out;
-    out.reserve(name.size());
-    std::size_t i = 0;
-    while (i < name.size()) {
-        const wchar_t c = name[i];
-        out.push_back(c);
-        ++i;
-        if (c != L'(') continue;
-        std::size_t digitsEnd = i;
-        while (digitsEnd < name.size() && name[digitsEnd] >= L'0' && name[digitsEnd] <= L'9') ++digitsEnd;
-        if (digitsEnd > i && digitsEnd + 1 < name.size() && name[digitsEnd] == L'-' && name[digitsEnd + 1] == L' ') {
-            i = digitsEnd + 2;  // "숫자- "를 건너뛴다
-        }
-    }
-    return out;
-}
+// (이름 정규화와 옮겨 꽂은 장치 찾기는 core/device_match.h)
 
 bool isHexDigit(wchar_t c) {
     return (c >= L'0' && c <= L'9') || (c >= L'a' && c <= L'f') || (c >= L'A' && c <= L'F');
@@ -332,14 +303,10 @@ private:
     bool noteDefaultDevice(const std::wstring& id);
     void checkNotifierAlive();
     std::wstring deviceName(const std::wstring& id) const;
-    void rememberDeviceNames();
-    bool isActiveDevice(const std::wstring& id) const;
-    std::vector<const RenderDeviceInfo*> sameNameDevices(const std::wstring& savedName) const;
-    bool findMovedDevice(const std::wstring& savedId, const std::wstring& savedName, const std::wstring& otherId,
-                         const RenderDeviceInfo** found) const;
-    void reconnectMovedDevices();
-    bool sameNameDeviceElsewhere(const std::wstring& savedId, const std::wstring& savedName,
-                                 const std::wstring& excludeId) const;
+    std::vector<NamedDevice> namedDevices() const;
+    bool rememberDeviceNames();
+    bool noteSelectionPeers(const std::vector<NamedDevice>& active);
+    bool reconnectMovedDevices(const std::vector<NamedDevice>& active);
     void fillDeviceCombos();
     void fillCombo(int id, const std::vector<ComboItem>& items, std::size_t selected);
     std::wstring itemText(const ComboItem& entry) const;
@@ -379,7 +346,7 @@ private:
     ComPtr<IMMDeviceEnumerator> enumerator_;
     DeviceNotifier* notifier_ = nullptr;  // unregister() 후 Release 해야 해서 직접 관리한다
 
-    std::vector<RenderDeviceInfo> devices_;  // 마지막으로 읽은 활성 출력 장치
+    std::vector<RenderDeviceInfo> devices_;  // 마지막으로 읽은 활성 출력 장치 (device_match 함수에는 namedDevices()로 넘긴다)
     std::wstring defaultId_;
     std::wstring defaultName_;
     // 콤보 항목 데이터에는 이 벡터의 인덱스를 넣는다
@@ -709,6 +676,13 @@ void MainWindow::applySourceSelection() {
     settings_.followDefaultSource = follow;
     settings_.sourceId = id;
     settings_.sourceName = name;
+    // 고정 원본을 직접 고르면 지금 함께 연결된 장치들로 peers를 새로 잡는다 (전 장치의 peers는 이 장치와 상관없다).
+    // 기본 장치 따라가기는 다시 찾을 저장 장치가 없으므로 비운다.
+    if (follow) {
+        settings_.sourcePeers.clear();
+    } else {
+        settings_.sourcePeers = peersFromActive(namedDevices(), id);
+    }
     logLine(L"원본 바꿈: %ls", follow ? L"(기본 장치 따라가기)" : name.c_str());
     saveNow();
     restartEngineIfActive();
@@ -739,6 +713,8 @@ void MainWindow::applyTargetSelection() {
 
     settings_.targetId = id;
     settings_.targetName = name;
+    // 직접 고른 장치는 지금 함께 연결된 장치들로 peers를 새로 잡는다 (전 장치의 peers는 버린다. 비우면 빈 목록)
+    settings_.targetPeers = peersFromActive(namedDevices(), id);
     logLine(L"보낼 장치 바꿈: %ls", id.empty() ? L"(없음)" : name.c_str());
     saveNow();
     restartEngineIfActive();
@@ -823,15 +799,19 @@ std::wstring MainWindow::waitingText(const EngineStatus& st) const {
     // 원본이 '기본 장치 따라가기'면 같은 장치가 된 것은 사용자가 고른 탓이 아니라 윈도우 출력이 바뀐 탓이다
     if (st.code == EngineCode::SameDevice && settings_.followDefaultSource) return kTextSameDeviceFollow;
     // 저장된 장치가 없는데 이름이 같은 장치가 연결돼 있으면 다른 포트에 꽂아 ID가 바뀐 것일 수 있다.
-    // (하나뿐이면 refreshDevices가 이미 그 장치로 바꿨다. 둘 이상이거나 원본·대상과 겹쳐 바꾸지 않은 경우)
-    // 다른 칸에 직접 고른 장치는 옮겨 꽂은 그 장치일 수 없으므로 빼고 센다.
+    // (하나로 정할 수 있었으면 refreshDevices가 이미 그 장치로 바꿨다. 후보가 둘 이상이거나, 원본·대상과 겹치거나,
+    //  저장된 장치를 함께 본 기록(peers)이 없어 쌍둥이와 구별할 수 없어 바꾸지 않은 경우)
+    // 저장된 장치와 함께 연결돼 있던 적이 있는 장치(peers)와 다른 칸에 직접 고른 장치는 옮겨 꽂은 그 장치일 수
+    // 없으므로 빼고 센다.
     if (st.code == EngineCode::TargetMissing &&
-        sameNameDeviceElsewhere(settings_.targetId, settings_.targetName,
-                                settings_.followDefaultSource ? std::wstring() : settings_.sourceId)) {
+        sameNameDeviceElsewhere(namedDevices(), settings_.targetId, settings_.targetName,
+                                settings_.followDefaultSource ? std::wstring() : settings_.sourceId,
+                                settings_.targetPeers)) {
         return kTextSameNameElsewhere;
     }
     if (st.code == EngineCode::SourceMissing && !settings_.followDefaultSource &&
-        sameNameDeviceElsewhere(settings_.sourceId, settings_.sourceName, settings_.targetId)) {
+        sameNameDeviceElsewhere(namedDevices(), settings_.sourceId, settings_.sourceName, settings_.targetId,
+                                settings_.sourcePeers)) {
         return kTextSameNameElsewhere;
     }
     return st.message.empty() ? engineCodeMessage(st.code, S_OK) : st.message;
@@ -1063,8 +1043,13 @@ void MainWindow::refreshDevices() {
     defaultName_ = deviceName(defaultId_);
     lastDefaultPoll_ = GetTickCount64();
     logDevicesIfChanged();
-    rememberDeviceNames();
-    reconnectMovedDevices();
+    // 고른 장치의 이름·peers를 적고, 옮겨 꽂은 장치를 다시 연결한다. 설정이 여러 곳에서 바뀌어도 한 번만 저장한다.
+    const std::vector<NamedDevice> active = namedDevices();
+    bool changed = rememberDeviceNames();
+    if (noteSelectionPeers(active)) changed = true;
+    const bool reconnected = reconnectMovedDevices(active);
+    if (changed || reconnected) saveNow();
+    if (reconnected) restartEngineIfActive();  // 멈춰 있으면 설정만 바뀐다
     fillDeviceCombos();
 }
 
@@ -1146,8 +1131,17 @@ std::wstring MainWindow::deviceName(const std::wstring& id) const {
     return std::wstring();
 }
 
-// 고른 장치가 연결돼 있으면 지금 이름을 설정에 적어 둔다 ("(연결 안 됨) 이름" 표시용)
-void MainWindow::rememberDeviceNames() {
+// devices_를 device_match 함수에 넘길 모양으로 옮긴다
+std::vector<NamedDevice> MainWindow::namedDevices() const {
+    std::vector<NamedDevice> named;
+    named.reserve(devices_.size());
+    for (const RenderDeviceInfo& d : devices_) named.push_back({d.id, d.name});
+    return named;
+}
+
+// 고른 장치가 연결돼 있으면 지금 이름을 설정에 적어 둔다 ("(연결 안 됨) 이름" 표시용).
+// 바뀌었으면 true (저장은 부른 쪽이 한다).
+bool MainWindow::rememberDeviceNames() {
     bool changed = false;
     auto update = [this, &changed](const std::wstring& id, std::wstring* name) {
         if (id.empty()) return;
@@ -1163,82 +1157,59 @@ void MainWindow::rememberDeviceNames() {
     };
     if (!settings_.followDefaultSource) update(settings_.sourceId, &settings_.sourceName);
     update(settings_.targetId, &settings_.targetName);
-    if (changed) saveNow();
+    return changed;
 }
 
-bool MainWindow::isActiveDevice(const std::wstring& id) const {
-    if (id.empty()) return false;
-    for (const RenderDeviceInfo& d : devices_) {
-        if (equalsIgnoreCase(d.id, id)) return true;
-    }
-    return false;
-}
-
-// 저장된 이름과 정규화한 이름이 같은(대소문자 무시) 연결된 장치들. 저장된 이름이 비었으면 없다.
-std::vector<const RenderDeviceInfo*> MainWindow::sameNameDevices(const std::wstring& savedName) const {
-    std::vector<const RenderDeviceInfo*> found;
-    if (savedName.empty()) return found;
-    const std::wstring wanted = normalizeDeviceName(savedName);
-    for (const RenderDeviceInfo& d : devices_) {
-        if (!d.name.empty() && equalsIgnoreCase(normalizeDeviceName(d.name), wanted)) found.push_back(&d);
-    }
-    return found;
-}
-
-// 저장된 장치(savedId)가 연결된 장치 목록에 없고, 이름이 같은 장치가 정확히 하나 있으며, 그 장치가 다른 칸의
-// 장치(otherId: 대상을 찾을 때는 지금 원본, 원본을 찾을 때는 대상)가 아니면 true와 그 장치를 *found에 준다.
-// savedId는 목록에 없으므로 찾은 장치는 저절로 savedId와도 다르다.
-bool MainWindow::findMovedDevice(const std::wstring& savedId, const std::wstring& savedName, const std::wstring& otherId,
-                                 const RenderDeviceInfo** found) const {
-    if (savedId.empty() || savedName.empty() || isActiveDevice(savedId)) return false;
-    const std::vector<const RenderDeviceInfo*> candidates = sameNameDevices(savedName);
-    if (candidates.size() != 1) return false;  // 없거나 둘 이상이면 어느 것인지 모르므로 바꾸지 않는다
-    if (!otherId.empty() && equalsIgnoreCase(candidates[0]->id, otherId)) return false;  // 원본 = 대상이 된다
-    *found = candidates[0];
-    return true;
+// 고른 장치가 연결돼 있으면 지금 함께 연결된 장치들을 그 칸의 peers에 더한다 (대상은 늘, 원본은 고정일 때).
+// 함께 연결돼 있던 장치는 나중에 고른 장치가 빠졌을 때 옮겨 꽂은 그 장치로 오인하지 않는다 (core/device_match.h).
+// 바뀌었으면 true (저장은 부른 쪽이 한다). rememberDeviceNames 뒤, reconnectMovedDevices 전에 부른다.
+bool MainWindow::noteSelectionPeers(const std::vector<NamedDevice>& active) {
+    bool changed = notePeers(&settings_.targetPeers, active, settings_.targetId);
+    if (!settings_.followDefaultSource && notePeers(&settings_.sourcePeers, active, settings_.sourceId)) changed = true;
+    return changed;
 }
 
 // 같은 장치를 다른 USB 포트나 그래픽카드의 다른 HDMI 출력에 꽂으면 엔드포인트 ID가 바뀌어, 저장된 ID로만
-// 찾으면 다시는 자동으로 시작하지 않는다. 저장된 ID가 목록에 없을 때 이름이 같은 장치가 하나뿐이면 그 장치로
-// 바꾼다 (rememberDeviceNames 뒤에 부른다).
+// 찾으면 다시는 자동으로 시작하지 않는다. 저장된 ID가 목록에 없을 때, 이름이 같고 저장된 장치와 함께 연결돼
+// 있던 적이 없는(peers에 없는) 장치가 하나뿐이면 그 장치로 바꾼다 (findMovedDevice).
+// 이름만 같은 다른 장치(같은 모델 둘)는 저장된 장치와 함께 연결돼 있던 적이 있어 peers에 있으므로, 저장된 장치가
+// 잠깐 빠져도 그 장치로 바꾸지 않는다. peers가 비었으면(함께 본 기록이 없으면) 구별할 수 없어 바꾸지 않는다.
+// 바꿨으면 true (저장과 엔진 다시 시작은 부른 쪽이 한다). noteSelectionPeers 뒤에 부른다.
+// - 바꿀 때 옛 peers는 그대로 두고 새 ID 기준으로 지금 함께 연결된 장치를 더한다 (쌍둥이가 그 순간 빠져 있어도
+//   잊지 않게). 옛 ID는 peers에 넣지 않는다: 장치를 원래 포트로 되돌리면 그 ID로 다시 찾아야 한다.
 // - 되풀이하지 않는다: 바꾼 ID는 지금 연결된 장치라 다음 갱신에서는 목록에 있어 다시 찾지 않는다.
 //   그 장치가 다시 빠지고 예전 장치가 돌아오면 그때 한 번 더 바뀔 뿐이다 (장치 변경마다 많아야 한 번).
 // - 원본과 대상이 같아지지 않는다: 대상 후보는 지금 원본(고정 원본, 따라가기면 지금 기본 장치)이 아니어야 하고,
 //   원본 후보는 (방금 바뀐 것을 포함한) 지금 대상이 아니어야 한다.
-void MainWindow::reconnectMovedDevices() {
+bool MainWindow::reconnectMovedDevices(const std::vector<NamedDevice>& active) {
     bool changed = false;
-    const RenderDeviceInfo* found = nullptr;
 
     const std::wstring sourceNow = settings_.followDefaultSource ? defaultId_ : settings_.sourceId;
-    if (findMovedDevice(settings_.targetId, settings_.targetName, sourceNow, &found)) {
-        logLine(L"보낼 장치의 ID가 바뀌어 이름이 같은 장치로 다시 연결: \"%ls\" [%ls] -> [%ls]", found->name.c_str(),
-                settings_.targetId.c_str(), found->id.c_str());
-        settings_.targetId = found->id;
-        settings_.targetName = found->name;
+    const int movedTarget =
+        findMovedDevice(active, settings_.targetId, settings_.targetName, sourceNow, settings_.targetPeers);
+    if (movedTarget >= 0) {
+        const NamedDevice& found = active[static_cast<std::size_t>(movedTarget)];
+        logLine(L"보낼 장치의 ID가 바뀌어 이름이 같은 장치로 다시 연결: \"%ls\" [%ls] -> [%ls]", found.name.c_str(),
+                settings_.targetId.c_str(), found.id.c_str());
+        settings_.targetId = found.id;
+        settings_.targetName = found.name;
+        notePeers(&settings_.targetPeers, active, settings_.targetId);
         changed = true;
     }
-    if (!settings_.followDefaultSource &&
-        findMovedDevice(settings_.sourceId, settings_.sourceName, settings_.targetId, &found)) {
-        logLine(L"원본 장치의 ID가 바뀌어 이름이 같은 장치로 다시 연결: \"%ls\" [%ls] -> [%ls]", found->name.c_str(),
-                settings_.sourceId.c_str(), found->id.c_str());
-        settings_.sourceId = found->id;
-        settings_.sourceName = found->name;
-        changed = true;
+    if (!settings_.followDefaultSource) {
+        const int movedSource =
+            findMovedDevice(active, settings_.sourceId, settings_.sourceName, settings_.targetId, settings_.sourcePeers);
+        if (movedSource >= 0) {
+            const NamedDevice& found = active[static_cast<std::size_t>(movedSource)];
+            logLine(L"원본 장치의 ID가 바뀌어 이름이 같은 장치로 다시 연결: \"%ls\" [%ls] -> [%ls]", found.name.c_str(),
+                    settings_.sourceId.c_str(), found.id.c_str());
+            settings_.sourceId = found.id;
+            settings_.sourceName = found.name;
+            notePeers(&settings_.sourcePeers, active, settings_.sourceId);
+            changed = true;
+        }
     }
-    if (!changed) return;
-    saveNow();
-    restartEngineIfActive();  // 멈춰 있으면 설정만 바뀐다
-}
-
-// 상태 줄 안내용: 저장된 장치(savedId)가 목록에 없는데 이름이 같은 장치가 연결돼 있는지.
-// excludeId(다른 칸에 직접 고른 장치)는 옮겨 꽂은 그 장치일 수 없으므로 세지 않는다.
-bool MainWindow::sameNameDeviceElsewhere(const std::wstring& savedId, const std::wstring& savedName,
-                                         const std::wstring& excludeId) const {
-    if (savedId.empty() || isActiveDevice(savedId)) return false;
-    for (const RenderDeviceInfo* d : sameNameDevices(savedName)) {
-        if (excludeId.empty() || !equalsIgnoreCase(d->id, excludeId)) return true;
-    }
-    return false;
+    return changed;
 }
 
 void MainWindow::fillDeviceCombos() {
@@ -1405,17 +1376,31 @@ void MainWindow::restartEngineIfActive() {
 }
 
 // 시작할 때 읽지 못한 설정 파일(loadSettings의 readFailed)을 처음 덮어쓰기 전에 SoundMirror.ini.bak로 복사해 둔다.
+// .bak이 이미 있으면(전에 보관한 설정일 수 있다) 덮어쓰지 않고 SoundMirror.ini.YYYYMMDD-HHMMSS.bak(지금 시각)로 복사한다.
 // 보관했거나 보관할 것이 없으면 true. 복사하지 못하면 false: 이번 저장은 건너뛰고 다음 저장 때 다시 해 본다.
 // 한 번 보관한 뒤로는 평소처럼 저장한다.
 bool MainWindow::backupUnreadSettings() {
     if (!backupBeforeSave_) return true;
-    const std::wstring backupPath = iniPath_ + L".bak";
-    if (CopyFileW(iniPath_.c_str(), backupPath.c_str(), FALSE)) {  // FALSE: 있으면 덮어쓴다
-        logLine(L"읽지 못했던 설정 파일을 덮어쓰기 전에 보관함: %ls", backupPath.c_str());
+    std::wstring backupPath = iniPath_ + L".bak";
+    bool keptOldBackup = false;
+    DWORD error = 0;
+    bool copied = CopyFileW(iniPath_.c_str(), backupPath.c_str(), TRUE) != FALSE;  // TRUE: 있으면 덮어쓰지 않고 실패
+    if (!copied) error = GetLastError();
+    if (!copied && (error == ERROR_FILE_EXISTS || error == ERROR_ALREADY_EXISTS)) {
+        // 있던 .bak은 그대로 두고 시각을 붙인 이름으로 보관한다. 이것도 이미 있으면(같은 초) 다음 저장 때 다시 한다.
+        keptOldBackup = true;
+        SYSTEMTIME now{};
+        GetLocalTime(&now);
+        backupPath = timestampedBackupPath(iniPath_, now.wYear, now.wMonth, now.wDay, now.wHour, now.wMinute, now.wSecond);
+        copied = CopyFileW(iniPath_.c_str(), backupPath.c_str(), TRUE) != FALSE;
+        if (!copied) error = GetLastError();
+    }
+    if (copied) {
+        logLine(L"읽지 못했던 설정 파일을 덮어쓰기 전에 보관함: %ls%ls", backupPath.c_str(),
+                keptOldBackup ? L" (이미 있던 .bak은 그대로 둠)" : L"");
         backupBeforeSave_ = false;
         return true;
     }
-    const DWORD error = GetLastError();
     if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) {
         // 그사이 원본이 없어졌다. 지킬 것이 없으니 평소처럼 저장한다 (계속 건너뛰면 영영 저장하지 못한다)
         logLine(L"읽지 못했던 설정 파일이 이제 없어 보관하지 않고 저장함: %ls", iniPath_.c_str());
