@@ -114,7 +114,7 @@ private:
     size_t fadeInTotal_ = 0;        // 진행 중인 페이드인 길이 (0이면 없음)
     size_t fadeInPos_ = 0;
     bool limiterOn_ = false;        // 채널 매핑이 소리를 더할 때(maxRowGain > 1)만 켠다
-    double limiterGain_ = 1.0;      // 리미터 이득 g. configure·reset에서 1
+    double limiterGain_ = 1.0;      // 리미터 이득 g. configure·reset·흐름 시작에서 1
     double limiterRelease_ = 0.0;   // 프레임마다 g += (1 - g) x 이 값 (시간 상수 80ms)
     PipelineStats stats_{};
     bool configured_ = false;

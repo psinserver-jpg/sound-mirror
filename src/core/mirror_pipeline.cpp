@@ -23,7 +23,8 @@
 //      - buffered > 목표 + 여유: overflows++, total - need = 목표가 되게 버림, 5ms 페이드인, 제어기 다시 시작
 //      - 아니고 다시 맞추기 요청: total - need > 목표 + 5ms이면 위와 같이 맞춤. 요청은 지운다
 //   2. priming 중이면: total - need >= 목표(그리고 이번 render를 채울 만큼 buffered)일 때 시작.
-//      넘는 만큼은 버리고, 5ms 페이드인, 제어기 다시 시작. 아니면 무음
+//      넘는 만큼은 버리고, 5ms 페이드인, 리미터 이득 1, 제어기 다시 시작. 아니면 무음
+//      (priming 동안에는 리미터가 돌지 않아 underrun 때 눌린 이득이 멈춰 있다)
 //   3. pull. 모자라면 underrun: 끝 2ms 페이드아웃, 나머지 0, priming으로
 //   4. 페이드인 -> 볼륨 램프 -> (다운믹스일 때) 피크 리미터 -> 출력 형식 변환
 //   5. 아직 흐르면 drift.update(pull 뒤 buffered + lag, produced x nominalStep)
@@ -242,6 +243,7 @@ void MirrorPipeline::render(void* out, size_t frames, double captureLagFrames) {
         const double lookahead = static_cast<double>(resampler_.filterDelayFrames());
         if (buffered + lag - need >= targetFrames_ && buffered >= need + lookahead) {
             flowing_ = true;
+            limiterGain_ = 1.0;  // priming 동안 멈춰 있던 이득을 되돌린다 (공격은 프레임 단위라 상한을 넘지 않는다)
             restartDrift = true;
             resampler_.setRatioAdjust(0.0);
             trimToTarget(lag, need);  // 넘는 만큼(render 한 주기 이하)은 버려 목표 지연에서 시작한다

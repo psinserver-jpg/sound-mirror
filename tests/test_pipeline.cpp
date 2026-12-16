@@ -735,7 +735,8 @@ SM_TEST(pipeline_downmix_limiter_releases_in_80ms) {
        << " (expect " << expectGain(0.075) << "), 400ms " << at400;
     std::printf("%s\n", os.str().c_str());
 
-    // reset 뒤에는 이득 1에서 시작한다. priming 동안에는 리미터가 돌지 않으므로 reset이 되돌려야 한다
+    // reset 뒤에는 이득 1에서 시작한다. priming 동안에는 리미터가 돌지 않으므로 reset과 흐름 시작이 1로 되돌린다
+    // (underrun 뒤 다시 흐를 때는 pipeline_downmix_limiter_restarts_at_unity_after_underrun이 본다)
     tone.setAmp(0.5f);
     pumpBlocks(p, tone, 20, rec);  // 다시 눌러 둔다
     p.reset();
@@ -746,6 +747,57 @@ SM_TEST(pipeline_downmix_limiter_releases_in_80ms) {
     while (first < after.size() / 2 && after[first * 2] == 0.0f) ++first;
     CHECK(first < 4800);
     CHECK_NEAR(toneAmpAt(after, 2, first + 300) / quiet, 1.0, 0.005);  // 페이드인 뒤 10ms
+}
+
+SM_TEST(pipeline_downmix_limiter_restarts_at_unity_after_underrun) {
+    // 7.1 -> 스테레오. 큰 소리(0.9, 출력 피크 1.99)가 리미터 이득을 0.49까지 누른 채 패킷이 끊겨 underrun이 난다.
+    // priming 동안에는 리미터가 돌지 않아 이득이 멈춰 있으므로, 흐름을 다시 시작할 때 1로 되돌려야 한다.
+    // 되돌리지 않으면 다시 시작한 작은 소리(0.1)가 처음 수백 ms 눌린다 (고치기 전: 페이드인 직후 0.61, 300ms 뒤 0.99).
+    MirrorPipeline p;
+    CHECK(p.configure(downmix71Config()));
+    ToneFeeder tone(1000.0, kRate, 8, 0.9f);
+    std::vector<float> rec;
+    pumpBlocks(p, tone, 100, rec);  // 큰 소리 1초
+    CHECK(p.stats().flowing);
+
+    // 패킷 없이 render만 한다. 채움(목표 992 = 960 + lookahead 32)을 다 꺼내면 underrun 1번, priming으로 돌아간다
+    std::vector<float> out(480 * 2);
+    for (int i = 0; i < 5; ++i) p.render(out.data(), 480);
+    CHECK_EQ(p.stats().underruns, uint64_t{1});
+    CHECK(!p.stats().flowing);
+
+    // 작은 소리로 다시 흘린다. 꺼낼 480 + 목표 992가 쌓인 render에서 흐름이 다시 시작하고, 그 render의
+    // 첫 프레임이 5ms(240프레임) 페이드인의 시작이다. 시작 시점은 lookahead에 따라 달라지므로 계산하지 않고 찾는다
+    tone.setAmp(0.1f);
+    std::vector<float> after;
+    size_t restart = 0;
+    bool restarted = false;
+    for (int i = 0; i < 40; ++i) {
+        const size_t blockStart = after.size() / 2;
+        pumpBlocks(p, tone, 1, after);
+        if (!restarted && p.stats().flowing) {
+            restarted = true;
+            restart = blockStart;
+        }
+    }
+    CHECK(restarted);
+    CHECK_EQ(p.stats().underruns, uint64_t{1});
+    const double quiet = 0.1 * kRowGain71;                            // 작은 소리의 리미터 없는 진폭 (0.2207)
+    const double gain = toneAmpAt(after, 2, restart + 300) / quiet;  // 페이드인 뒤 6.25~16.25ms
+    CHECK_NEAR(gain, 1.0, 0.005);
+    std::ostringstream os;
+    os.precision(5);
+    os << "    info limiter_restart: gain after fade-in " << gain << ", restart at frame " << restart;
+    std::printf("%s\n", os.str().c_str());
+
+    // 큰 소리로 다시 시작해도 이득 1에서 상한을 넘지 않는다 (공격은 프레임 단위로 바로 걸린다)
+    for (int i = 0; i < 5; ++i) p.render(out.data(), 480);
+    CHECK_EQ(p.stats().underruns, uint64_t{2});
+    tone.setAmp(0.9f);
+    std::vector<float> loud;
+    pumpBlocks(p, tone, 20, loud);
+    CHECK(p.stats().flowing);
+    CHECK_BETWEEN(peakAbs(loud.data(), loud.size(), 1, 0), kLimitCeiling - 0.01, kLimitCeiling + 1e-6);
 }
 
 // ---------------------------------------------------------------------------
@@ -1007,7 +1059,7 @@ SM_TEST(pipeline_biased_lag_underruns_without_guard) {
     const SimResult r = runSim(s);
     printEngineSim("normal/48k2/bias10/no-guard", r);
     CHECK(r.underruns > 0u);
-    CHECK(!r.lagOff);  // 안전장치를 쓰지 않으면 lag는 끄지 않는다
+    CHECK(r.minRawLagMs >= 9.0);  // bias 10ms가 raw lag에 실렸다 (실측 10.02..20.98ms)
 }
 
 SM_TEST(pipeline_lag_guard_after_packet_gap) {
