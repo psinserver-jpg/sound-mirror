@@ -109,7 +109,7 @@
 ## 병렬 실행 규칙 (서브에이전트용)
 
 - **파일 소유:** 각 작업은 자기 'Files' 목록에 있는 파일만 만들거나 고친다.
-- **빌드:** `make`를 돌리지 않는다. 자기 파일만 아래 명령으로 개인 임시 폴더(`/private/tmp/claude-501/s/693788841828/scratchpad/<작업 이름>/`)에 빌드한다.
+- **빌드:** `make`를 돌리지 않는다. 자기 파일만 아래 명령으로 개인 임시 폴더(예: `$TMPDIR/sm-<작업 이름>/`)에 빌드한다.
   - 코어 테스트: `c++ -std=c++17 -O2 -Wall -Wextra -Wpedantic -Werror -Wshorten-64-to-32 -Wfloat-conversion -Wimplicit-int-conversion -Isrc <소스들> tests/test_main.cpp <테스트들> -o <임시폴더>/t && <임시폴더>/t`
   - 코어 파일 MSVC 대비 검사: `x86_64-w64-mingw32-g++ -std=c++17 -O2 -Wall -Wextra -Wpedantic -Werror -Wconversion -Isrc -c <파일> -o <임시폴더>/x.o`
   - 윈도우 컴파일만: `x86_64-w64-mingw32-g++ -std=c++17 -O2 -Wall -Wextra -Wpedantic -Werror -Wconversion -municode -DUNICODE -D_UNICODE -DWIN32_LEAN_AND_MEAN -DNOMINMAX -Isrc -c <파일> -o <임시폴더>/x.o`
