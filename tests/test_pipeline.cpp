@@ -170,6 +170,30 @@ PipelineConfig downmix71Config() {
     return cfg;
 }
 
+// 5.1 -> 스테레오는 LFE를 버리고 (1 + 2 x 0.7071) x 0.7071 = 1.707이 한 출력에 더해진다
+constexpr double kRowGain51 = (1.0 + 2.0 * kH) * kH;
+
+// 5.1(0x3F: FL FR FC LFE BL BR) Float32 48kHz -> 스테레오 Float32 48kHz, 목표 20ms
+PipelineConfig downmix51Config() {
+    PipelineConfig cfg = stereoConfig();
+    cfg.input = StreamFormat{48000, 6, 0x3F, SampleType::Float32};
+    return cfg;
+}
+
+// 5.1 -> 스테레오 파이프라인에 큰 소리(0.9, 출력 피크 1.54)를 1초 흘려 리미터 이득을 0.64까지 눌러 둔다.
+// 끊김 없이 흐르는지, 마지막 10ms의 피크가 상한에 붙었는지(이득이 눌렸는지) 확인한다
+void pressLimiter51(MirrorPipeline& p, ToneFeeder& tone) {
+    tone.setAmp(0.9f);
+    std::vector<float> loud;
+    pumpBlocks(p, tone, 100, loud);
+    CHECK_EQ(p.stats().underruns, uint64_t{0});
+    CHECK(p.stats().flowing);
+    CHECK(loud.size() >= 480 * 2);
+    if (loud.size() < 480 * 2) return;
+    const float* last = loud.data() + (loud.size() - 480 * 2);
+    CHECK_BETWEEN(peakAbs(last, 480, 2, 0), kLimitCeiling - 0.01, kLimitCeiling + 1e-6);
+}
+
 // 엔진과 같은 설정의 시뮬레이션 길이
 constexpr double kEngineLikeSeconds = 120.0;
 
@@ -736,7 +760,8 @@ SM_TEST(pipeline_downmix_limiter_releases_in_80ms) {
     std::printf("%s\n", os.str().c_str());
 
     // reset 뒤에는 이득 1에서 시작한다. priming 동안에는 리미터가 돌지 않으므로 reset과 흐름 시작이 1로 되돌린다
-    // (underrun 뒤 다시 흐를 때는 pipeline_downmix_limiter_restarts_at_unity_after_underrun이 본다)
+    // (underrun 뒤 다시 흐를 때, 흐르는 중 다시 맞추기·넘침 뒤는 pipeline_downmix_limiter_restarts_at_unity_after_underrun,
+    //  _after_resync, _after_overflow가 본다)
     tone.setAmp(0.5f);
     pumpBlocks(p, tone, 20, rec);  // 다시 눌러 둔다
     p.reset();
@@ -796,6 +821,90 @@ SM_TEST(pipeline_downmix_limiter_restarts_at_unity_after_underrun) {
     tone.setAmp(0.9f);
     std::vector<float> loud;
     pumpBlocks(p, tone, 20, loud);
+    CHECK(p.stats().flowing);
+    CHECK_BETWEEN(peakAbs(loud.data(), loud.size(), 1, 0), kLimitCeiling - 0.01, kLimitCeiling + 1e-6);
+}
+
+SM_TEST(pipeline_downmix_limiter_restarts_at_unity_after_resync) {
+    // 5.1 -> 스테레오. 큰 소리(0.9)가 리미터 이득을 0.64까지 누른 뒤 render가 멈춘다 (엔진 render 스레드가 멈춰
+    // 대상 장치가 굶은 경우). 그동안 작은 소리(0.1)가 100ms 쌓이고 엔진이 noteDiscontinuity를 부르면, 다음 render는
+    // 흐르는 채로 목표까지 버리고(다시 맞추기) 5ms 페이드인으로 다시 시작한다. 페이드인은 끊긴 뒤 새로 시작하는
+    // 소리라 리미터 이득도 1에서 시작해야 한다. 이어 가면 새 소리가 처음 수백 ms 눌린다
+    // (고치기 전: 페이드인 직후 약 0.68, 시간 상수 80ms로 돌아온다).
+    MirrorPipeline p;
+    CHECK(p.configure(downmix51Config()));
+    ToneFeeder tone(1000.0, kRate, 6, 0.9f);
+    pressLimiter51(p, tone);
+
+    tone.setAmp(0.1f);
+    const size_t queued = 100 * 48;  // 100ms (목표보다 많고 넘침 여유 200ms보다 적다)
+    p.pushCapture(tone.next(queued).data(), queued, false);
+    p.noteDiscontinuity();
+    std::vector<float> after;
+    pumpBlocks(p, tone, 1, after);  // 다시 맞추는 render. 첫 프레임이 5ms(240프레임) 페이드인의 시작이다
+    const PipelineStats s = p.stats();
+    CHECK_EQ(s.discontinuities, uint64_t{1});
+    CHECK_EQ(s.overflows, uint64_t{0});
+    CHECK_EQ(s.underruns, uint64_t{0});
+    CHECK(s.flowing);
+    CHECK_BETWEEN(p.bufferedMs(), kFlowTargetMs - 1.0, kFlowTargetMs + 1.0);  // 목표까지 버렸다
+    pumpBlocks(p, tone, 2, after);
+    const double quiet = 0.1 * kRowGain51;                // 작은 소리의 리미터 없는 진폭 (0.1707)
+    const double gain = toneAmpAt(after, 2, 240) / quiet;  // 페이드인이 끝난 바로 뒤 10ms (5~15ms)
+    CHECK_NEAR(gain, 1.0, 0.005);
+    std::ostringstream os;
+    os.precision(5);
+    os << "    info limiter_resync: gain after fade-in " << gain;
+    std::printf("%s\n", os.str().c_str());
+
+    // 큰 소리로 다시 맞춰도 이득 1에서 상한을 넘지 않는다 (공격은 프레임 단위로 바로 걸린다)
+    tone.setAmp(0.9f);
+    p.pushCapture(tone.next(queued).data(), queued, false);
+    p.noteDiscontinuity();
+    std::vector<float> loud;
+    pumpBlocks(p, tone, 20, loud);
+    CHECK_EQ(p.stats().discontinuities, uint64_t{2});
+    CHECK_EQ(p.stats().underruns, uint64_t{0});
+    CHECK(p.stats().flowing);
+    CHECK_BETWEEN(peakAbs(loud.data(), loud.size(), 1, 0), kLimitCeiling - 0.01, kLimitCeiling + 1e-6);
+}
+
+SM_TEST(pipeline_downmix_limiter_restarts_at_unity_after_overflow) {
+    // 5.1 -> 스테레오. 다시 맞추기와 같이 큰 소리(0.9)로 리미터 이득을 누른 뒤 render 없이 작은 소리(0.1)가 300ms
+    // 쌓이면, 다음 render가 넘침(목표 + 200ms 초과)을 세고 목표까지 버린 뒤 5ms 페이드인으로 다시 시작한다.
+    // 이때도 리미터 이득은 1에서 시작해야 한다 (고치기 전: 페이드인 직후 약 0.68).
+    MirrorPipeline p;
+    CHECK(p.configure(downmix51Config()));
+    ToneFeeder tone(1000.0, kRate, 6, 0.9f);
+    pressLimiter51(p, tone);
+
+    tone.setAmp(0.1f);
+    const size_t queued = 300 * 48;  // 300ms
+    p.pushCapture(tone.next(queued).data(), queued, false);
+    std::vector<float> after;
+    pumpBlocks(p, tone, 1, after);  // 넘침을 세고 맞추는 render. 첫 프레임이 5ms(240프레임) 페이드인의 시작이다
+    const PipelineStats s = p.stats();
+    CHECK_EQ(s.overflows, uint64_t{1});
+    CHECK_EQ(s.discontinuities, uint64_t{0});
+    CHECK_EQ(s.underruns, uint64_t{0});
+    CHECK(s.flowing);
+    CHECK_BETWEEN(p.bufferedMs(), kFlowTargetMs - 1.0, kFlowTargetMs + 1.0);  // 목표까지 버렸다
+    pumpBlocks(p, tone, 2, after);
+    const double quiet = 0.1 * kRowGain51;                // 작은 소리의 리미터 없는 진폭 (0.1707)
+    const double gain = toneAmpAt(after, 2, 240) / quiet;  // 페이드인이 끝난 바로 뒤 10ms (5~15ms)
+    CHECK_NEAR(gain, 1.0, 0.005);
+    std::ostringstream os;
+    os.precision(5);
+    os << "    info limiter_overflow: gain after fade-in " << gain;
+    std::printf("%s\n", os.str().c_str());
+
+    // 큰 소리로 넘쳐도 이득 1에서 상한을 넘지 않는다 (공격은 프레임 단위로 바로 걸린다)
+    tone.setAmp(0.9f);
+    p.pushCapture(tone.next(queued).data(), queued, false);
+    std::vector<float> loud;
+    pumpBlocks(p, tone, 20, loud);
+    CHECK_EQ(p.stats().overflows, uint64_t{2});
+    CHECK_EQ(p.stats().underruns, uint64_t{0});
     CHECK(p.stats().flowing);
     CHECK_BETWEEN(peakAbs(loud.data(), loud.size(), 1, 0), kLimitCeiling - 0.01, kLimitCeiling + 1e-6);
 }

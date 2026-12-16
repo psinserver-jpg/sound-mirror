@@ -76,6 +76,7 @@ private:
     void makeRoom(size_t frames);
     // 클럭 보정 제어기(배운 비율 포함)와 리샘플러 비율을 함께 초기화한다. configure·reset에서만 쓴다
     void resetDrift(double totalFrames);
+    // 5ms 페이드인을 시작하고 리미터 이득을 1로 되돌린다 (흐름 시작, 넘침, 다시 맞추기: 끊긴 뒤 새로 시작하는 소리)
     void startFadeIn();
     // 볼륨 램프를 끝낸 값으로 맞춘다 (무음을 내는 동안에는 램프가 필요 없다)
     void finishVolumeRamp();
@@ -114,7 +115,7 @@ private:
     size_t fadeInTotal_ = 0;        // 진행 중인 페이드인 길이 (0이면 없음)
     size_t fadeInPos_ = 0;
     bool limiterOn_ = false;        // 채널 매핑이 소리를 더할 때(maxRowGain > 1)만 켠다
-    double limiterGain_ = 1.0;      // 리미터 이득 g. configure·reset·흐름 시작에서 1
+    double limiterGain_ = 1.0;      // 리미터 이득 g. configure·reset과 페이드인을 시작할 때(흐름 시작, 넘침, 다시 맞추기) 1
     double limiterRelease_ = 0.0;   // 프레임마다 g += (1 - g) x 이 값 (시간 상수 80ms)
     PipelineStats stats_{};
     bool configured_ = false;
