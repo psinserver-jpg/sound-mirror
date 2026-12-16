@@ -73,16 +73,15 @@ public:
 
 private:
     // --- private 멤버는 구현에 맞게 바꿔도 된다 ---
-    static unsigned __stdcall threadEntry(void* self);
-    void threadMain();
+    // 스레드 한 번 실행분이 쓰는 모든 상태(설정 복사본, stop·wake·render 이벤트, 볼륨, SRWLOCK으로 보호하는
+    // 상태 스냅샷)와 오디오 스레드 코드. 정의는 mirror_engine.cpp에 있다.
+    // 엔진과 스레드가 참조 수로 함께 소유한다. 그래서 stop()이 5초를 기다려도 끝나지 않은 스레드가
+    // 나중에 끝나더라도 이미 사라졌을 수 있는 엔진 객체를 건드리지 않는다.
+    struct Run;
+    static unsigned __stdcall threadEntry(void* run);
 
-    HANDLE thread_ = nullptr;
-    HANDLE stopEvent_ = nullptr;
-    HANDLE wakeEvent_ = nullptr;
-    EngineConfig cfg_;
-    std::atomic<float> volume_{1.0f};
-    mutable SRWLOCK lock_ = SRWLOCK_INIT;
-    EngineStatus status_;
+    HANDLE thread_ = nullptr;  // 지금 오디오 스레드 (없으면 nullptr). GUI 스레드만 바꾼다
+    Run* run_ = nullptr;       // start()부터 stop()까지 유지. GUI 스레드만 바꾼다
 };
 
 }  // namespace sm
