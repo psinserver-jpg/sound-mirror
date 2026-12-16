@@ -1,0 +1,12 @@
+// 윈도우·앱 헤더가 모두 함께 컴파일되는지만 확인 (make check-win-headers, -fsyntax-only)
+#include "app/main_window.h"
+#include "app/resource.h"
+#include "app/tray_icon.h"
+#include "win/autostart.h"
+#include "win/com_ptr.h"
+#include "win/device_notifier.h"
+#include "win/log.h"
+#include "win/mirror_engine.h"
+#include "win/paths.h"
+#include "win/settings.h"
+#include "win/wasapi_util.h"
