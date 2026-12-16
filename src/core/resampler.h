@@ -49,13 +49,22 @@ public:
 
 private:
     // --- 아래 private 멤버는 구현에 맞게 바꿔도 된다 (public API는 바꾸지 말 것) ---
-    ResamplerConfig cfg_{};
+    void buildTable();
+    // 앞쪽에 더는 필요 없는 프레임이 버퍼의 절반을 넘으면 memmove로 당기고 그만큼 pos_에서 뺀다
+    void compactFront();
+    // 지금 더 저장할 수 있는 프레임 수 (floor(pos_)부터 capacity까지, 물리 버퍼 한계 포함)
+    size_t roomFrames() const;
+    // push/pushSilence 공통. in이 nullptr이면 무음을 쓴다
+    size_t write(const float* in, size_t frames);
+
+    ResamplerConfig cfg_{};     // configure에서 범위를 맞춘 설정
+    bool ready_ = false;        // 올바른 설정으로 configure 됐는지 (아니면 push/pull은 0)
     double step_ = 1.0;
     double adjust_ = 0.0;
     std::vector<float> table_;  // (phases + 1) x taps
+    std::vector<float> coef_;   // pull에서 위상 보간한 계수 (taps)
     std::vector<float> buf_;    // 선형 입력 버퍼 (프레임 x 채널)
     size_t bufFrames_ = 0;      // buf_ 용량(프레임)
-    size_t start_ = 0;          // 버퍼에서 아직 필요한 첫 프레임
     size_t end_ = 0;            // 다음에 쓸 프레임 위치
     double pos_ = 0.0;          // 다음 출력의 분수 입력 위치 (버퍼 인덱스 기준)
 };
