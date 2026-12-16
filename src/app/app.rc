@@ -4,6 +4,7 @@
 
 #include <winresrc.h>
 #include "resource.h"
+#include "version.h"
 
 LANGUAGE LANG_NEUTRAL, SUBLANG_NEUTRAL
 
@@ -12,9 +13,9 @@ IDI_APP ICON "icon.ico"
 // CREATEPROCESS_MANIFEST_RESOURCE_ID (1), RT_MANIFEST (24)
 1 24 "app.manifest"
 
-// About 260 x 205 dialog units. Widths leave room for Korean text in Malgun Gothic 9pt
-// (status: 2 lines, hint: 3 lines). WS_GROUP is explicit so rc.exe and windres agree.
-IDD_MAIN DIALOGEX 0, 0, 260, 205
+// About 260 x 213 dialog units. Widths leave room for Korean text in Malgun Gothic 9pt
+// (status: 3 lines, hint: 3 lines). WS_GROUP is explicit so rc.exe and windres agree.
+IDD_MAIN DIALOGEX 0, 0, 260, 213
 STYLE DS_SETFONT | DS_CENTER | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX
 CAPTION "SoundMirror"
 CLASS "SoundMirrorMainWnd"
@@ -34,18 +35,19 @@ BEGIN
     COMBOBOX        IDC_LATENCY, 73, 88, 180, 100, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
 
     PUSHBUTTON      "", IDC_START, 7, 108, 62, 20, WS_GROUP | WS_TABSTOP
-    LTEXT           "", IDC_STATUS, 75, 110, 178, 18, SS_NOPREFIX | WS_GROUP
+    LTEXT           "", IDC_STATUS, 75, 110, 178, 26, SS_NOPREFIX | WS_GROUP
 
-    AUTOCHECKBOX    "", IDC_START_ON_LAUNCH, 7, 136, 246, 10, WS_GROUP | WS_TABSTOP
-    AUTOCHECKBOX    "", IDC_AUTOSTART, 7, 150, 246, 10, WS_TABSTOP
+    AUTOCHECKBOX    "", IDC_START_ON_LAUNCH, 7, 144, 246, 10, WS_GROUP | WS_TABSTOP
+    AUTOCHECKBOX    "", IDC_AUTOSTART, 7, 158, 246, 10, WS_TABSTOP
 
-    CONTROL         "", -1, "Static", SS_ETCHEDHORZ | WS_GROUP, 7, 167, 246, 1
-    LTEXT           "", IDC_HINT, 7, 173, 246, 26, SS_NOPREFIX | WS_GROUP
+    CONTROL         "", -1, "Static", SS_ETCHEDHORZ | WS_GROUP, 7, 175, 246, 1
+    LTEXT           "", IDC_HINT, 7, 181, 246, 26, SS_NOPREFIX | WS_GROUP
 END
 
+// Version numbers come from version.h (plain macros only, no # stringizing, so rc.exe and windres agree).
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 1,0,0,0
- PRODUCTVERSION 1,0,0,0
+ FILEVERSION SM_VERSION_MAJOR,SM_VERSION_MINOR,SM_VERSION_PATCH,0
+ PRODUCTVERSION SM_VERSION_MAJOR,SM_VERSION_MINOR,SM_VERSION_PATCH,0
  FILEFLAGSMASK VS_FFI_FILEFLAGSMASK
  FILEFLAGS 0x0L
  FILEOS VOS_NT_WINDOWS32
@@ -57,11 +59,11 @@ BEGIN
         BLOCK "041204b0"
         BEGIN
             VALUE "FileDescription", "SoundMirror"
-            VALUE "FileVersion", "1.0.0.0"
+            VALUE "FileVersion", SM_VERSION_FILE_STR
             VALUE "InternalName", "SoundMirror"
             VALUE "OriginalFilename", "SoundMirror.exe"
             VALUE "ProductName", "SoundMirror"
-            VALUE "ProductVersion", "1.0.0.0"
+            VALUE "ProductVersion", SM_VERSION_FILE_STR
         END
     END
     BLOCK "VarFileInfo"

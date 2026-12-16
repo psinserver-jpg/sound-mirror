@@ -16,26 +16,39 @@ namespace {
 
 const char kSection[] = "SoundMirror";
 constexpr char kUtf8Bom[] = "\xEF\xBB\xBF";
-constexpr LONGLONG kMaxIniBytes = 1024 * 1024;  // 이보다 큰 설정 파일은 깨진 것으로 보고 기본값을 쓴다
+constexpr LONGLONG kMaxIniBytes = 1024 * 1024;  // 이보다 큰 설정 파일은 깨진 것으로 보고 읽지 않는다
 
 constexpr int kMinLatency = static_cast<int>(LatencyMode::Low);
 constexpr int kMaxLatency = static_cast<int>(LatencyMode::Stable);
 
-// 파일 전체를 읽는다. 없거나 너무 크거나 읽기에 실패하면 false
-bool readWholeFile(const std::wstring& path, std::string* out) {
+constexpr int kReadRetries = 3;      // 읽기에 실패하면 이만큼 더 읽어 본다 (백신·동기화 프로그램이 잠깐 잡고 있는 경우)
+constexpr DWORD kReadRetryMs = 200;  // 다시 읽기 간격
+
+// 파일 전체를 읽는다. 실패하면 false이고 *error에 원인을 넣는다: CreateFileW·GetFileSizeEx·ReadFile의
+// GetLastError 값(없으면 ERROR_FILE_NOT_FOUND, 폴더가 없으면 ERROR_PATH_NOT_FOUND), 너무 크면 ERROR_FILE_TOO_LARGE.
+bool readWholeFile(const std::wstring& path, std::string* out, DWORD* error) {
+    *error = ERROR_SUCCESS;
     HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                               nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (file == INVALID_HANDLE_VALUE) return false;
+    if (file == INVALID_HANDLE_VALUE) {
+        *error = GetLastError();
+        return false;
+    }
 
     bool ok = false;
     LARGE_INTEGER size{};
-    if (GetFileSizeEx(file, &size) && size.QuadPart >= 0 && size.QuadPart <= kMaxIniBytes) {
+    if (!GetFileSizeEx(file, &size)) {
+        *error = GetLastError();
+    } else if (size.QuadPart < 0 || size.QuadPart > kMaxIniBytes) {
+        *error = ERROR_FILE_TOO_LARGE;
+    } else {
         std::string data(static_cast<size_t>(size.QuadPart), '\0');
         size_t total = 0;
         ok = true;
         while (total < data.size()) {
             DWORD got = 0;
             if (!ReadFile(file, &data[total], static_cast<DWORD>(data.size() - total), &got, nullptr)) {
+                *error = GetLastError();  // CloseHandle 전에 받아 둔다
                 ok = false;
                 break;
             }
@@ -82,10 +95,27 @@ bool writeAll(HANDLE file, const std::string& text) {
 
 }  // namespace
 
-AppSettings loadSettings(const std::wstring& iniPath) {
+AppSettings loadSettings(const std::wstring& iniPath, bool* readFailed) {
+    if (readFailed) *readFailed = false;
     AppSettings s;  // 기본값
+    if (iniPath.empty()) return s;
+
+    // 없는 파일만 처음 실행으로 본다. 그 밖의 실패를 '없음'과 똑같이 다루면 기본값으로 시작했다가
+    // 다음 저장 때 실제 설정을 덮어쓴다.
     std::string bytes;
-    if (iniPath.empty() || !readWholeFile(iniPath, &bytes)) return s;
+    for (int attempt = 0;; ++attempt) {
+        DWORD error = ERROR_SUCCESS;
+        if (readWholeFile(iniPath, &bytes, &error)) break;
+        if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) return s;
+        logLine(L"설정 파일을 읽지 못함 (%d/%d번째, 오류 %lu): %ls", attempt + 1, kReadRetries + 1, error,
+                iniPath.c_str());
+        if (attempt >= kReadRetries) {
+            logLine(L"설정 파일을 끝내 읽지 못해 기본값으로 시작함 (덮어쓰기 전에 원본을 보관한다)");
+            if (readFailed) *readFailed = true;
+            return s;
+        }
+        Sleep(kReadRetryMs);
+    }
 
     IniFile ini;
     ini.parse(toUtf8Text(bytes));

@@ -20,6 +20,7 @@
 
 #include "app/resource.h"
 #include "app/tray_icon.h"
+#include "app/version.h"
 #include "core/latency.h"
 #include "core/text_util.h"
 #include "win/autostart.h"
@@ -40,6 +41,9 @@ constexpr wchar_t kMainClassName[] = L"SoundMirrorMainWnd";  // app.rc의 CLASS,
 constexpr UINT kMsgTray = WM_APP + 1;            // 트레이 아이콘 마우스 이벤트 (lParam = 마우스 메시지)
 constexpr UINT kMsgDevicesChanged = WM_APP + 2;  // DeviceNotifier가 보낸다
 constexpr UINT kMsgShowWindow = WM_APP + 3;      // 두 번째로 실행된 프로그램이 보낸다 (main.cpp와 같은 값)
+// kMsgShowWindow의 답 (main.cpp와 같은 값): 창을 보였다 / 이미 끝내는 중이라 보이지 않았다
+constexpr LONG_PTR kShowReplyShown = 1;
+constexpr LONG_PTR kShowReplyClosing = 0;
 
 // 타이머
 constexpr UINT_PTR kTimerStatus = 1;     // 상태 표시 갱신
@@ -49,6 +53,7 @@ constexpr UINT kStatusIntervalMs = 300;
 constexpr UINT kDevicesDelayMs = 200;
 constexpr UINT kSmokeTestMs = 3000;
 constexpr ULONGLONG kDefaultPollMs = 3000;                 // 기본 장치 이름 다시 확인 간격
+constexpr ULONGLONG kNoticeGraceMs = 1000;                 // 폴링이 먼저 본 기본 장치 변경에 알림이 늦게 와도 되는 시간
 constexpr ULONGLONG kDeviceAccessRetryMs = 5000;           // 장치 열거자·알림 등록 재시도 간격
 constexpr ULONGLONG kSummaryLogMs = 10ULL * 60ULL * 1000ULL;  // 상태 요약 기록 간격
 
@@ -72,7 +77,12 @@ constexpr wchar_t kTextStart[] = L"시작";
 constexpr wchar_t kTextStop[] = L"중지";
 constexpr wchar_t kTextStateStopped[] = L"멈춤";
 constexpr wchar_t kTextStateStarting[] = L"시작하는 중…";
-constexpr wchar_t kTextStateRunningFormat[] = L"동작 중 · 지연 약 %.2f초 · 끊김 %llu회";
+constexpr wchar_t kTextStateRunningFormat[] = L"동작 중 · 지연 약 %.0fms · 끊김 %llu회";  // 지연은 ms 정수
+// 엔진 SameDevice인데 원본이 '기본 장치 따라가기'일 때: 사용자가 고른 게 아니라 윈도우 출력이 바뀐 것이다
+constexpr wchar_t kTextSameDeviceFollow[] =
+    L"윈도우 소리 출력이 보낼 장치와 같아졌어요. 윈도우 소리 출력을 다른 장치로 바꾸면 자동으로 다시 시작해요.";
+// 엔진 TargetMissing·SourceMissing인데 정규화한 이름이 같은 장치가 연결돼 있을 때 (포트를 옮겨 ID가 바뀐 경우)
+constexpr wchar_t kTextSameNameElsewhere[] = L"같은 이름의 장치가 다른 곳에 연결돼 있어요. 목록에서 다시 골라 주세요.";
 constexpr wchar_t kTextStartOnLaunch[] = L"프로그램을 켜면 바로 시작";
 constexpr wchar_t kTextAutostart[] = L"윈도우 켤 때 자동 실행";
 constexpr wchar_t kTextHint[] =
@@ -87,6 +97,9 @@ constexpr wchar_t kMenuExit[] = L"종료";
 constexpr wchar_t kBalloonTitle[] = L"SoundMirror가 계속 동작 중이에요";
 constexpr wchar_t kBalloonText[] =
     L"창을 닫아도 여기서 계속 소리를 보내요. 끄려면 이 아이콘을 오른쪽 클릭하고 '종료'를 누르세요.";
+// 멈춘 채로 창을 닫을 때 (실행마다 한 번)
+constexpr wchar_t kBalloonStoppedTitle[] = L"SoundMirror가 트레이에 있어요";
+constexpr wchar_t kBalloonStoppedText[] = L"지금은 소리를 보내지 않아요. 아이콘을 두 번 눌러 창을 열고 시작을 누르세요.";
 
 // 콤보 항목 종류
 enum class ItemKind {
@@ -100,9 +113,92 @@ struct ComboItem {
     ItemKind kind;
     std::wstring id;
     std::wstring name;
+    bool tagged;  // 같은 목록에 이름이 같은 다른 장치가 있어 이름 뒤에 " [#xxxx]"를 붙인다
 };
 
 constexpr std::size_t kNoItem = static_cast<std::size_t>(-1);
+
+// ---- 장치 이름 ----
+
+// 장치 이름에서 윈도우가 같은 종류의 장치를 구별하려고 붙이는 번호를 뗀다 (순수 함수).
+// 같은 장치를 다른 USB 포트나 그래픽카드의 다른 HDMI 출력에 꽂으면 엔드포인트 ID가 바뀌고 이 번호도
+// 생기거나 바뀔 수 있어서, 저장된 장치를 이름으로 다시 찾을 때 쓴다. 비교는 대소문자 무시(ASCII)로 한다.
+// '(' 바로 뒤의 "숫자- "(숫자 1개 이상, '-', 공백 1개)만 지운다. '('마다 본다.
+//   "스피커(2- USB Audio Device)"     -> "스피커(USB Audio Device)"
+//   "Speakers (12- USB Audio Device)" -> "Speakers (USB Audio Device)"  (두 자리 번호)
+//   "헤드폰 (3- Realtek(R) Audio)"    -> "헤드폰 (Realtek(R) Audio)"    (안쪽 "(R)"은 번호가 아니다)
+//   "스피커(USB Audio Device)"        -> 그대로 (번호 없음)
+//   "스피커(2-USB Audio Device)"      -> 그대로 ('-' 뒤에 공백이 없으면 장치 이름의 일부로 본다)
+//   "스피커(- USB)", "스피커(2 USB)"   -> 그대로 (숫자나 '-'가 없다)
+//   "2- 스피커", "스피커 2- USB"      -> 그대로 ('(' 바로 뒤가 아니다)
+//   "스피커(2- "                       -> "스피커("  (끝에서 잘린 이름)
+//   ""                                 -> ""
+std::wstring normalizeDeviceName(const std::wstring& name) {
+    std::wstring out;
+    out.reserve(name.size());
+    std::size_t i = 0;
+    while (i < name.size()) {
+        const wchar_t c = name[i];
+        out.push_back(c);
+        ++i;
+        if (c != L'(') continue;
+        std::size_t digitsEnd = i;
+        while (digitsEnd < name.size() && name[digitsEnd] >= L'0' && name[digitsEnd] <= L'9') ++digitsEnd;
+        if (digitsEnd > i && digitsEnd + 1 < name.size() && name[digitsEnd] == L'-' && name[digitsEnd + 1] == L' ') {
+            i = digitsEnd + 2;  // "숫자- "를 건너뛴다
+        }
+    }
+    return out;
+}
+
+bool isHexDigit(wchar_t c) {
+    return (c >= L'0' && c <= L'9') || (c >= L'a' && c <= L'f') || (c >= L'A' && c <= L'F');
+}
+
+// 엔드포인트 ID 끝 GUID의 마지막 16진수 4글자 (소문자). 이름이 같은 장치를 화면에서 구별하는 데 쓴다.
+// 예: "{0.0.0.00000000}.{4e2c0a6f-9e5b-4b8c-8d1f-2a7b3c9d0e1f}" -> "0e1f".
+// 모양이 다르면 끝의 '}'(있으면)를 빼고 맨 끝에서 16진수를 4글자까지 모은다. 하나도 없으면 빈 문자열.
+std::wstring idTag(const std::wstring& id) {
+    std::size_t end = id.size();
+    if (end > 0 && id[end - 1] == L'}') --end;
+    std::size_t begin = end;
+    while (begin > 0 && end - begin < 4 && isHexDigit(id[begin - 1])) --begin;
+    std::wstring tag = id.substr(begin, end - begin);
+    for (wchar_t& c : tag) {
+        if (c >= L'A' && c <= L'F') c = static_cast<wchar_t>(c - L'A' + L'a');
+    }
+    return tag;
+}
+
+// 화면에 보일 장치 이름. 이름이 비었으면 ID를 보인다. tagged면 뒤에 " [#xxxx]"를 붙인다.
+std::wstring deviceLabel(const std::wstring& id, const std::wstring& name, bool tagged) {
+    std::wstring label = name.empty() ? id : name;
+    if (tagged && !name.empty()) {
+        const std::wstring tag = idTag(id);
+        if (!tag.empty()) label += L" [#" + tag + L"]";
+    }
+    return label;
+}
+
+// items의 장치 항목(연결된 장치, "(연결 안 됨)") 가운데 ID가 다르고 이름이 같은(대소문자 무시) 것이 있는지.
+// 이름이 비면 ID가 보이므로 겹치지 않는다.
+bool nameClashes(const std::vector<ComboItem>& items, const std::wstring& id, const std::wstring& name) {
+    if (name.empty()) return false;
+    for (const ComboItem& other : items) {
+        if (other.kind != ItemKind::Device && other.kind != ItemKind::Missing) continue;
+        if (equalsIgnoreCase(other.id, id)) continue;
+        if (equalsIgnoreCase(other.name, name)) return true;
+    }
+    return false;
+}
+
+// 이름이 겹치는 장치 항목에만 " [#xxxx]" 표시를 정한다
+void markNameClashes(std::vector<ComboItem>* items) {
+    for (ComboItem& entry : *items) {
+        const bool isDevice = entry.kind == ItemKind::Device || entry.kind == ItemKind::Missing;
+        entry.tagged = isDevice && nameClashes(*items, entry.id, entry.name);
+    }
+}
 
 int latencyIndex(LatencyMode mode) {
     return std::clamp(static_cast<int>(mode), 0, static_cast<int>(std::size(kTextLatencyItems)) - 1);
@@ -158,13 +254,15 @@ bool registerMainClass(HINSTANCE instance, HICON bigIcon, HICON smallIcon) {
 
 class MainWindow {
 public:
+    // settingsReadFailed: 시작할 때 설정 파일이 있는데 읽지 못했다 (첫 저장 전에 원본을 .bak로 보관한다)
     MainWindow(HINSTANCE instance, const LaunchOptions& opts, std::wstring iniPath, AppSettings settings,
-               HICON trayIcon)
+               bool settingsReadFailed, HICON trayIcon)
         : instance_(instance),
           opts_(opts),
           iniPath_(std::move(iniPath)),
           settings_(std::move(settings)),
-          trayIconHandle_(trayIcon) {}
+          trayIconHandle_(trayIcon),
+          backupBeforeSave_(settingsReadFailed) {}
 
     ~MainWindow() {
         cleanup();
@@ -215,8 +313,10 @@ private:
     void initTexts();
     void updateVolumeLabel();
     void updateStatus();
+    std::wstring waitingText(const EngineStatus& st) const;
     void syncAutostartCheck();
     void showWindowFront();
+    bool showForAnotherLaunch();
     void hideToTray();
     void showTrayMenu();
     void openLogFile();
@@ -229,8 +329,17 @@ private:
     void refreshDevices();
     void logDevicesIfChanged();
     void pollDefaultDevice();
+    bool noteDefaultDevice(const std::wstring& id);
+    void checkNotifierAlive();
     std::wstring deviceName(const std::wstring& id) const;
     void rememberDeviceNames();
+    bool isActiveDevice(const std::wstring& id) const;
+    std::vector<const RenderDeviceInfo*> sameNameDevices(const std::wstring& savedName) const;
+    bool findMovedDevice(const std::wstring& savedId, const std::wstring& savedName, const std::wstring& otherId,
+                         const RenderDeviceInfo** found) const;
+    void reconnectMovedDevices();
+    bool sameNameDeviceElsewhere(const std::wstring& savedId, const std::wstring& savedName,
+                                 const std::wstring& excludeId) const;
     void fillDeviceCombos();
     void fillCombo(int id, const std::vector<ComboItem>& items, std::size_t selected);
     std::wstring itemText(const ComboItem& entry) const;
@@ -250,6 +359,7 @@ private:
     void restartEngineIfActive();
     void toggleEngine();
     void onAutostartClicked();
+    bool backupUnreadSettings();
     void saveNow();
     void flushSettings();
     void logSummaryIfDue();
@@ -261,6 +371,7 @@ private:
     std::wstring iniPath_;
     AppSettings settings_;
     HICON trayIconHandle_;
+    bool backupBeforeSave_;  // 시작할 때 읽지 못한 설정 파일을 아직 .bak로 보관하지 않았다 (보관 전에는 저장하지 않는다)
     HWND hwnd_ = nullptr;
 
     MirrorEngine engine_;
@@ -277,12 +388,20 @@ private:
 
     UINT taskbarCreatedMsg_ = 0;
     bool filling_ = false;              // 콤보를 코드로 채우는 중 (선택 알림 무시)
-    bool volumeDirty_ = false;          // 볼륨을 바꿨지만 아직 저장 안 함
+    bool unsaved_ = false;              // 파일에 아직 쓰지 않은 설정이 있다 (볼륨을 끄는 중, 저장 실패·보류)
     bool devicesTimerPending_ = false;
     bool cleanedUp_ = false;
     bool saveFailLogged_ = false;
     bool enumeratorFailLogged_ = false;
     bool notifierFailLogged_ = false;
+    bool stoppedHintShown_ = false;     // 이번 실행에서 '멈춤' 트레이 풍선을 이미 띄웠다 (설정에는 남기지 않는다)
+
+    // 장치 알림이 살아 있는지 보는 데 쓴다 (noteDefaultDevice, checkNotifierAlive)
+    // 다음에 기본 장치를 읽을 때 바뀌어 있어도 이상하지 않다: 그 사이 알림이 왔거나, 알림을 막 등록했거나,
+    // 아직 한 번도 읽지 않았다. 읽을 때마다 끈다.
+    bool defaultChangeExpected_ = true;
+    bool noticeOverdue_ = false;  // 알림 없이 바뀐 기본 장치를 봐서 알림을 기다리는 중
+    ULONGLONG noticeOverdueSince_ = 0;
 
     // 같은 글을 다시 넣어 깜빡이지 않도록 마지막으로 보인 글을 기억한다
     std::wstring shownStatus_;
@@ -374,7 +493,9 @@ INT_PTR MainWindow::handleMessage(UINT msg, WPARAM wParam, LPARAM lParam) {
             return TRUE;
 
         case kMsgShowWindow:
-            showWindowFront();
+            // 두 번째로 실행된 프로그램에 답한다. 끝내는 중이라는 답(0)을 받은 쪽은 이 프로그램이 끝나기를
+            // 기다렸다가 새로 시작한다 (main.cpp). 창이 파괴된 뒤에는 기본 처리라 0이 간다.
+            SetWindowLongPtrW(hwnd_, DWLP_MSGRESULT, showForAnotherLaunch() ? kShowReplyShown : kShowReplyClosing);
             return TRUE;
 
         default:
@@ -496,12 +617,12 @@ void MainWindow::onVolumeScroll(int code) {
         std::clamp(static_cast<int>(SendMessageW(item(IDC_VOLUME), TBM_GETPOS, 0, 0)), 0, 100);
     if (pos != settings_.volumePercent) {
         settings_.volumePercent = pos;
-        volumeDirty_ = true;
+        unsaved_ = true;
         engine_.setVolume(static_cast<float>(pos) / 100.0f);
         updateVolumeLabel();
     }
     // 끄는 동안에는 매번 저장하지 않고 손을 뗄 때 한 번 저장한다
-    if ((code == TB_ENDTRACK || code == TB_THUMBPOSITION) && volumeDirty_) saveNow();
+    if ((code == TB_ENDTRACK || code == TB_THUMBPOSITION) && unsaved_) saveNow();
 }
 
 void MainWindow::onAutostartClicked() {
@@ -644,6 +765,7 @@ void MainWindow::onTimer(UINT_PTR id) {
     if (id == kTimerStatus) {
         updateStatus();
         pollDefaultDevice();
+        checkNotifierAlive();
         retryDeviceAccessIfDue();
         logSummaryIfDue();
     } else if (id == kTimerDevices) {
@@ -675,8 +797,9 @@ void MainWindow::updateStatus() {
             tip = kTipWaiting;
             break;
         case EngineState::Running: {
+            // 지연은 ms 정수로 보인다 (초 소수 둘째 자리는 45ms 근처에서 0.04와 0.05를 오갔다)
             wchar_t buf[128] = {};
-            if (std::swprintf(buf, std::size(buf), kTextStateRunningFormat, st.latencyMs / 1000.0,
+            if (std::swprintf(buf, std::size(buf), kTextStateRunningFormat, st.latencyMs,
                               static_cast<unsigned long long>(st.glitches)) < 0) {
                 buf[0] = L'\0';
             }
@@ -686,13 +809,32 @@ void MainWindow::updateStatus() {
         }
         case EngineState::Waiting:
         case EngineState::Error:
-            statusText = st.message.empty() ? engineCodeMessage(st.code, S_OK) : st.message;
-            tip = kTipWaiting;
+            statusText = waitingText(st);
+            tip = kTipWaiting;  // 트레이 툴팁에는 엔진 문구를 쓰지 않는다
             break;
     }
     setText(IDC_STATUS, statusText, &shownStatus_);
     setText(IDC_START, engine_.isActive() ? kTextStop : kTextStart, &shownButton_);
     tray_.setTip(tip);  // 같은 글이면 TrayIcon이 셸을 부르지 않는다
+}
+
+// 대기·오류 상태 줄. 기본은 엔진 문구이고, 엔진이 모르는 사정을 화면 쪽에서 알 때만 바꾼다.
+std::wstring MainWindow::waitingText(const EngineStatus& st) const {
+    // 원본이 '기본 장치 따라가기'면 같은 장치가 된 것은 사용자가 고른 탓이 아니라 윈도우 출력이 바뀐 탓이다
+    if (st.code == EngineCode::SameDevice && settings_.followDefaultSource) return kTextSameDeviceFollow;
+    // 저장된 장치가 없는데 이름이 같은 장치가 연결돼 있으면 다른 포트에 꽂아 ID가 바뀐 것일 수 있다.
+    // (하나뿐이면 refreshDevices가 이미 그 장치로 바꿨다. 둘 이상이거나 원본·대상과 겹쳐 바꾸지 않은 경우)
+    // 다른 칸에 직접 고른 장치는 옮겨 꽂은 그 장치일 수 없으므로 빼고 센다.
+    if (st.code == EngineCode::TargetMissing &&
+        sameNameDeviceElsewhere(settings_.targetId, settings_.targetName,
+                                settings_.followDefaultSource ? std::wstring() : settings_.sourceId)) {
+        return kTextSameNameElsewhere;
+    }
+    if (st.code == EngineCode::SourceMissing && !settings_.followDefaultSource &&
+        sameNameDeviceElsewhere(settings_.sourceId, settings_.sourceName, settings_.targetId)) {
+        return kTextSameNameElsewhere;
+    }
+    return st.message.empty() ? engineCodeMessage(st.code, S_OK) : st.message;
 }
 
 void MainWindow::setText(int id, const std::wstring& text, std::wstring* shown) {
@@ -735,7 +877,8 @@ INT_PTR MainWindow::onCtlColorStatic(HDC dc, HWND control) {
 
 void MainWindow::showWindowFront() {
     if (!hwnd_) return;
-    syncAutostartCheck();  // 숨어 있는 동안 바뀌었을 수 있다
+    syncAutostartCheck();     // 숨어 있는 동안 바뀌었을 수 있다
+    scheduleDeviceRefresh();  // 장치 목록도 새로 읽는다 (숨어 있는 동안 알림을 놓쳤을 수 있다)
     ShowWindow(hwnd_, IsIconic(hwnd_) ? SW_RESTORE : SW_SHOW);
     // 프로세스의 첫 ShowWindow는 STARTUPINFO 값(예: 최소화)으로 바뀔 수 있으므로 결과를 보고 한 번 더 맞춘다
     if (!IsWindowVisible(hwnd_)) ShowWindow(hwnd_, SW_SHOW);
@@ -749,14 +892,30 @@ void MainWindow::showWindowFront() {
     }
 }
 
+// 두 번째로 실행된 프로그램이 창을 보여 달라고 할 때 (kMsgShowWindow). 보였으면 true.
+// 정리를 시작한 뒤(종료 메뉴, 윈도우 종료)에는 보이지 않고 false: 그쪽이 이 프로그램이 끝나기를 기다리게 한다.
+bool MainWindow::showForAnotherLaunch() {
+    if (cleanedUp_) return false;
+    showWindowFront();
+    return true;
+}
+
 void MainWindow::hideToTray() {
     ShowWindow(hwnd_, SW_HIDE);
-    if (!settings_.trayHintShown) {
-        tray_.showBalloon(kBalloonTitle, kBalloonText);
-        settings_.trayHintShown = true;
-        saveNow();
+    if (engine_.isActive()) {
+        // 소리를 보내는 중(연결을 기다리는 중 포함): '계속 동작 중' 안내는 처음 한 번만 (설정에 기억한다)
+        if (!settings_.trayHintShown) {
+            tray_.showBalloon(kBalloonTitle, kBalloonText);
+            settings_.trayHintShown = true;
+            saveNow();
+        }
+    } else if (!stoppedHintShown_) {
+        // 멈춰 있으면 '계속 보내요'가 틀린 말이다. 소리를 보내지 않는다고 알린다.
+        // trayHintShown은 그대로 두어 나중에 동작 중에 닫을 때 위 안내가 한 번 나오게 하고, 이 안내는 실행마다 한 번만.
+        tray_.showBalloon(kBalloonStoppedTitle, kBalloonStoppedText);
+        stoppedHintShown_ = true;
     }
-    flushSettings();  // 휠처럼 끝 알림 없이 바꾼 볼륨이 남아 있으면 저장
+    flushSettings();  // 휠처럼 끝 알림 없이 바꾼 볼륨이나 미뤄진 저장이 남아 있으면 저장
 }
 
 void MainWindow::onTrayEvent(UINT mouseMsg) {
@@ -849,6 +1008,7 @@ void MainWindow::ensureDeviceAccess() {
         }
         notifier_ = notifier;
         notifierFailLogged_ = false;
+        defaultChangeExpected_ = true;  // 등록하기 전에 바뀐 것은 이 알림이 알려 주지 않는다
     }
 }
 
@@ -857,9 +1017,12 @@ void MainWindow::retryDeviceAccessIfDue() {
     const ULONGLONG now = GetTickCount64();
     if (now - lastDeviceAccessTry_ < kDeviceAccessRetryMs) return;
     lastDeviceAccessTry_ = now;
+    const bool hadEnumerator = static_cast<bool>(enumerator_);
     ensureDeviceAccess();
-    if (notifier_) {
-        logLine(L"장치 변경 알림 등록됨");
+    if (notifier_) logLine(L"장치 변경 알림 등록됨");
+    // 열거자나 알림을 새로 갖췄으면 그동안 놓친 변경이 있을 수 있다: 목록을 다시 읽고 엔진도 다시 판단하게 한다
+    if (notifier_ || (!hadEnumerator && enumerator_)) {
+        engine_.notifyDevicesChanged();
         scheduleDeviceRefresh();
     }
 }
@@ -872,6 +1035,9 @@ void MainWindow::releaseNotifier() {
 }
 
 void MainWindow::onDevicesChanged() {
+    // 알림이 살아 있다는 표시 (noteDefaultDevice, checkNotifierAlive가 본다)
+    defaultChangeExpected_ = true;
+    noticeOverdue_ = false;
     // 엔진은 바로 깨워 경로를 다시 판단하게 하고(멈춰 있으면 엔진이 무시한다), 목록은 알림을 모아 한 번에 갱신한다
     engine_.notifyDevicesChanged();
     scheduleDeviceRefresh();
@@ -888,15 +1054,17 @@ void MainWindow::scheduleDeviceRefresh() {
 
 void MainWindow::refreshDevices() {
     devices_.clear();
-    defaultId_.clear();
+    std::wstring readDefaultId;
     if (enumerator_) {
         devices_ = listActiveRenderDevices(enumerator_.get());
-        defaultId_ = defaultRenderDeviceId(enumerator_.get());
+        readDefaultId = defaultRenderDeviceId(enumerator_.get());
     }
+    noteDefaultDevice(readDefaultId);  // 창을 열 때 등 폴링보다 먼저 기본 장치 변경을 볼 수 있다
     defaultName_ = deviceName(defaultId_);
     lastDefaultPoll_ = GetTickCount64();
     logDevicesIfChanged();
     rememberDeviceNames();
+    reconnectMovedDevices();
     fillDeviceCombos();
 }
 
@@ -908,24 +1076,59 @@ void MainWindow::logDevicesIfChanged() {
     loggedDevices_ = signature;
     logLine(L"출력 장치 %u개, 기본 장치: %ls", static_cast<unsigned>(devices_.size()),
             defaultName_.empty() ? L"(없음)" : defaultName_.c_str());
-    for (const RenderDeviceInfo& d : devices_) logLine(L"  - %ls", d.name.c_str());
+    for (const RenderDeviceInfo& d : devices_) logLine(L"  - %ls [%ls]", d.name.c_str(), d.id.c_str());
 }
 
-// 기본 장치가 바뀌면 알림으로 목록 전체를 다시 채우지만, 알림이 늦거나 등록에 실패했을 때를 위해
-// 원본이 '기본 장치 따라가기'일 때는 몇 초마다 직접 확인해 0번 항목의 '(지금: …)'을 맞춘다.
+// 기본 장치가 바뀌면 알림으로 목록 전체를 다시 채우지만, 알림이 늦거나 등록에 실패했거나 등록이 소리 없이
+// 죽었을 때를 위해, 원본이 '기본 장치 따라가기'일 때는 몇 초마다 직접 확인한다.
+// 바뀐 것을 보면 알림이 왔든 안 왔든 엔진을 깨우고(noteDefaultDevice) 목록을 다시 읽는다.
 void MainWindow::pollDefaultDevice() {
     if (!settings_.followDefaultSource || !enumerator_) return;
     const ULONGLONG now = GetTickCount64();
     if (now - lastDefaultPoll_ < kDefaultPollMs) return;
     lastDefaultPoll_ = now;
-    const std::wstring id = defaultRenderDeviceId(enumerator_.get());
-    if (id != defaultId_) {
-        defaultId_ = id;
-        defaultName_ = deviceName(id);
-        // 알림 등록에 실패한 상태면 엔진도 여기서 깨운다 (등록돼 있으면 알림이 따로 온다)
-        if (!notifier_) engine_.notifyDevicesChanged();
+    if (noteDefaultDevice(defaultRenderDeviceId(enumerator_.get()))) {
+        defaultName_ = deviceName(defaultId_);
+        scheduleDeviceRefresh();
     }
     updateDefaultItemText();
+}
+
+// 기본 장치 ID를 새로 읽었을 때 (refreshDevices, pollDefaultDevice). 바뀌었으면 defaultId_를 바꾸고 true.
+// 누가 먼저 봤든 바뀌었으면 엔진을 깨운다 (같은 경로면 엔진이 그대로 둔다).
+// 마지막으로 읽은 뒤 장치 변경 알림 없이 바뀌어 있으면 알림 등록이 죽었을 수 있다. 다만 알림 콜백이 조금
+// 늦게 올 수도 있으므로 바로 죽었다고 보지 않고 kNoticeGraceMs 기다린다 (checkNotifierAlive).
+bool MainWindow::noteDefaultDevice(const std::wstring& id) {
+    const bool expected = defaultChangeExpected_;
+    defaultChangeExpected_ = false;
+    if (id == defaultId_) return false;
+    defaultId_ = id;
+    if (!expected && notifier_ && !noticeOverdue_) {
+        noticeOverdue_ = true;
+        noticeOverdueSince_ = GetTickCount64();
+    }
+    engine_.notifyDevicesChanged();
+    return true;
+}
+
+// 알림 없이 바뀐 기본 장치를 본 뒤 kNoticeGraceMs가 지나도록 알림이 하나도 오지 않았으면
+// (오디오 서비스가 다시 시작돼 등록이 풀린 경우 등) 기록하고 열거자부터 다시 만들어 다시 등록한다.
+void MainWindow::checkNotifierAlive() {
+    if (!noticeOverdue_) return;
+    const ULONGLONG now = GetTickCount64();
+    if (now - noticeOverdueSince_ < kNoticeGraceMs) return;
+    noticeOverdue_ = false;
+    if (!notifier_) return;  // 그사이 등록이 풀렸으면 retryDeviceAccessIfDue가 다시 만든다
+    logLine(L"기본 장치가 바뀌었는데 장치 변경 알림이 %llu ms 안에 오지 않음: 장치 열거자와 알림을 다시 만듦",
+            static_cast<unsigned long long>(kNoticeGraceMs));
+    releaseNotifier();
+    enumerator_.reset();
+    lastDeviceAccessTry_ = now;  // 실패하면 retryDeviceAccessIfDue가 간격을 두고 다시 한다
+    ensureDeviceAccess();
+    if (notifier_) logLine(L"장치 변경 알림 다시 등록됨");
+    // 새 열거자로 목록을 다시 읽고 엔진도 다시 판단하게 한다
+    engine_.notifyDevicesChanged();
+    scheduleDeviceRefresh();
 }
 
 std::wstring MainWindow::deviceName(const std::wstring& id) const {
@@ -963,11 +1166,86 @@ void MainWindow::rememberDeviceNames() {
     if (changed) saveNow();
 }
 
+bool MainWindow::isActiveDevice(const std::wstring& id) const {
+    if (id.empty()) return false;
+    for (const RenderDeviceInfo& d : devices_) {
+        if (equalsIgnoreCase(d.id, id)) return true;
+    }
+    return false;
+}
+
+// 저장된 이름과 정규화한 이름이 같은(대소문자 무시) 연결된 장치들. 저장된 이름이 비었으면 없다.
+std::vector<const RenderDeviceInfo*> MainWindow::sameNameDevices(const std::wstring& savedName) const {
+    std::vector<const RenderDeviceInfo*> found;
+    if (savedName.empty()) return found;
+    const std::wstring wanted = normalizeDeviceName(savedName);
+    for (const RenderDeviceInfo& d : devices_) {
+        if (!d.name.empty() && equalsIgnoreCase(normalizeDeviceName(d.name), wanted)) found.push_back(&d);
+    }
+    return found;
+}
+
+// 저장된 장치(savedId)가 연결된 장치 목록에 없고, 이름이 같은 장치가 정확히 하나 있으며, 그 장치가 다른 칸의
+// 장치(otherId: 대상을 찾을 때는 지금 원본, 원본을 찾을 때는 대상)가 아니면 true와 그 장치를 *found에 준다.
+// savedId는 목록에 없으므로 찾은 장치는 저절로 savedId와도 다르다.
+bool MainWindow::findMovedDevice(const std::wstring& savedId, const std::wstring& savedName, const std::wstring& otherId,
+                                 const RenderDeviceInfo** found) const {
+    if (savedId.empty() || savedName.empty() || isActiveDevice(savedId)) return false;
+    const std::vector<const RenderDeviceInfo*> candidates = sameNameDevices(savedName);
+    if (candidates.size() != 1) return false;  // 없거나 둘 이상이면 어느 것인지 모르므로 바꾸지 않는다
+    if (!otherId.empty() && equalsIgnoreCase(candidates[0]->id, otherId)) return false;  // 원본 = 대상이 된다
+    *found = candidates[0];
+    return true;
+}
+
+// 같은 장치를 다른 USB 포트나 그래픽카드의 다른 HDMI 출력에 꽂으면 엔드포인트 ID가 바뀌어, 저장된 ID로만
+// 찾으면 다시는 자동으로 시작하지 않는다. 저장된 ID가 목록에 없을 때 이름이 같은 장치가 하나뿐이면 그 장치로
+// 바꾼다 (rememberDeviceNames 뒤에 부른다).
+// - 되풀이하지 않는다: 바꾼 ID는 지금 연결된 장치라 다음 갱신에서는 목록에 있어 다시 찾지 않는다.
+//   그 장치가 다시 빠지고 예전 장치가 돌아오면 그때 한 번 더 바뀔 뿐이다 (장치 변경마다 많아야 한 번).
+// - 원본과 대상이 같아지지 않는다: 대상 후보는 지금 원본(고정 원본, 따라가기면 지금 기본 장치)이 아니어야 하고,
+//   원본 후보는 (방금 바뀐 것을 포함한) 지금 대상이 아니어야 한다.
+void MainWindow::reconnectMovedDevices() {
+    bool changed = false;
+    const RenderDeviceInfo* found = nullptr;
+
+    const std::wstring sourceNow = settings_.followDefaultSource ? defaultId_ : settings_.sourceId;
+    if (findMovedDevice(settings_.targetId, settings_.targetName, sourceNow, &found)) {
+        logLine(L"보낼 장치의 ID가 바뀌어 이름이 같은 장치로 다시 연결: \"%ls\" [%ls] -> [%ls]", found->name.c_str(),
+                settings_.targetId.c_str(), found->id.c_str());
+        settings_.targetId = found->id;
+        settings_.targetName = found->name;
+        changed = true;
+    }
+    if (!settings_.followDefaultSource &&
+        findMovedDevice(settings_.sourceId, settings_.sourceName, settings_.targetId, &found)) {
+        logLine(L"원본 장치의 ID가 바뀌어 이름이 같은 장치로 다시 연결: \"%ls\" [%ls] -> [%ls]", found->name.c_str(),
+                settings_.sourceId.c_str(), found->id.c_str());
+        settings_.sourceId = found->id;
+        settings_.sourceName = found->name;
+        changed = true;
+    }
+    if (!changed) return;
+    saveNow();
+    restartEngineIfActive();  // 멈춰 있으면 설정만 바뀐다
+}
+
+// 상태 줄 안내용: 저장된 장치(savedId)가 목록에 없는데 이름이 같은 장치가 연결돼 있는지.
+// excludeId(다른 칸에 직접 고른 장치)는 옮겨 꽂은 그 장치일 수 없으므로 세지 않는다.
+bool MainWindow::sameNameDeviceElsewhere(const std::wstring& savedId, const std::wstring& savedName,
+                                         const std::wstring& excludeId) const {
+    if (savedId.empty() || isActiveDevice(savedId)) return false;
+    for (const RenderDeviceInfo* d : sameNameDevices(savedName)) {
+        if (excludeId.empty() || !equalsIgnoreCase(d->id, excludeId)) return true;
+    }
+    return false;
+}
+
 void MainWindow::fillDeviceCombos() {
     // 원본: 0번은 항상 '윈도우 기본 출력 장치', 이어서 연결된 장치, 저장된 장치가 없으면 "(연결 안 됨)"
     sourceItems_.clear();
-    sourceItems_.push_back({ItemKind::FollowDefault, std::wstring(), std::wstring()});
-    for (const RenderDeviceInfo& d : devices_) sourceItems_.push_back({ItemKind::Device, d.id, d.name});
+    sourceItems_.push_back({ItemKind::FollowDefault, std::wstring(), std::wstring(), false});
+    for (const RenderDeviceInfo& d : devices_) sourceItems_.push_back({ItemKind::Device, d.id, d.name, false});
     std::size_t sourceSel = 0;
     if (!settings_.followDefaultSource) {
         sourceSel = kNoItem;
@@ -978,18 +1256,19 @@ void MainWindow::fillDeviceCombos() {
             }
         }
         if (sourceSel == kNoItem) {
-            sourceItems_.push_back({ItemKind::Missing, settings_.sourceId, settings_.sourceName});
+            sourceItems_.push_back({ItemKind::Missing, settings_.sourceId, settings_.sourceName, false});
             sourceSel = sourceItems_.size() - 1;
         }
     }
+    markNameClashes(&sourceItems_);  // 0번 '(지금: …)'도 이 목록으로 정한다 (defaultItemText)
     fillCombo(IDC_SOURCE, sourceItems_, sourceSel);
 
     // 대상: 미선택이면 "(장치를 골라 주세요)", 이어서 연결된 장치, 저장된 장치가 없으면 "(연결 안 됨)"
     targetItems_.clear();
     if (settings_.targetId.empty()) {
-        targetItems_.push_back({ItemKind::Placeholder, std::wstring(), std::wstring()});
+        targetItems_.push_back({ItemKind::Placeholder, std::wstring(), std::wstring(), false});
     }
-    for (const RenderDeviceInfo& d : devices_) targetItems_.push_back({ItemKind::Device, d.id, d.name});
+    for (const RenderDeviceInfo& d : devices_) targetItems_.push_back({ItemKind::Device, d.id, d.name, false});
     std::size_t targetSel = 0;
     if (!settings_.targetId.empty()) {
         targetSel = kNoItem;
@@ -1000,10 +1279,11 @@ void MainWindow::fillDeviceCombos() {
             }
         }
         if (targetSel == kNoItem) {
-            targetItems_.push_back({ItemKind::Missing, settings_.targetId, settings_.targetName});
+            targetItems_.push_back({ItemKind::Missing, settings_.targetId, settings_.targetName, false});
             targetSel = targetItems_.size() - 1;
         }
     }
+    markNameClashes(&targetItems_);
     fillCombo(IDC_TARGET, targetItems_, targetSel);
 }
 
@@ -1030,9 +1310,9 @@ std::wstring MainWindow::itemText(const ComboItem& entry) const {
         case ItemKind::FollowDefault:
             return defaultItemText();
         case ItemKind::Device:
-            return entry.name.empty() ? entry.id : entry.name;
+            return deviceLabel(entry.id, entry.name, entry.tagged);
         case ItemKind::Missing:
-            return std::wstring(kTextMissingPrefix) + (entry.name.empty() ? entry.id : entry.name);
+            return std::wstring(kTextMissingPrefix) + deviceLabel(entry.id, entry.name, entry.tagged);
         case ItemKind::Placeholder:
             return kTextTargetPlaceholder;
     }
@@ -1041,7 +1321,9 @@ std::wstring MainWindow::itemText(const ComboItem& entry) const {
 
 std::wstring MainWindow::defaultItemText() const {
     if (defaultId_.empty()) return kTextDefaultNone;
-    return std::wstring(kTextDefaultNowPrefix) + (defaultName_.empty() ? defaultId_ : defaultName_) + L")";
+    // 원본 목록에 이름이 같은 다른 장치가 있으면 어느 장치가 기본인지 보이도록 같은 표시를 붙인다
+    const bool tagged = nameClashes(sourceItems_, defaultId_, defaultName_);
+    return std::wstring(kTextDefaultNowPrefix) + deviceLabel(defaultId_, defaultName_, tagged) + L")";
 }
 
 // 원본 0번 항목의 글만 바꾼다 (목록 전체를 다시 채우지 않는다)
@@ -1122,20 +1404,47 @@ void MainWindow::restartEngineIfActive() {
     if (engine_.isActive()) engine_.start(makeEngineConfig());  // start()가 멈춘 뒤 새 설정으로 다시 시작한다
 }
 
+// 시작할 때 읽지 못한 설정 파일(loadSettings의 readFailed)을 처음 덮어쓰기 전에 SoundMirror.ini.bak로 복사해 둔다.
+// 보관했거나 보관할 것이 없으면 true. 복사하지 못하면 false: 이번 저장은 건너뛰고 다음 저장 때 다시 해 본다.
+// 한 번 보관한 뒤로는 평소처럼 저장한다.
+bool MainWindow::backupUnreadSettings() {
+    if (!backupBeforeSave_) return true;
+    const std::wstring backupPath = iniPath_ + L".bak";
+    if (CopyFileW(iniPath_.c_str(), backupPath.c_str(), FALSE)) {  // FALSE: 있으면 덮어쓴다
+        logLine(L"읽지 못했던 설정 파일을 덮어쓰기 전에 보관함: %ls", backupPath.c_str());
+        backupBeforeSave_ = false;
+        return true;
+    }
+    const DWORD error = GetLastError();
+    if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) {
+        // 그사이 원본이 없어졌다. 지킬 것이 없으니 평소처럼 저장한다 (계속 건너뛰면 영영 저장하지 못한다)
+        logLine(L"읽지 못했던 설정 파일이 이제 없어 보관하지 않고 저장함: %ls", iniPath_.c_str());
+        backupBeforeSave_ = false;
+        return true;
+    }
+    logLine(L"설정 파일 보관 실패 (오류 %lu): %ls. 원본을 덮어쓰지 않도록 이번 저장은 건너뜀", error, backupPath.c_str());
+    return false;
+}
+
 void MainWindow::saveNow() {
     if (opts_.smokeTest) return;  // --smoke-test는 설정을 저장하지 않는다
+    if (!backupUnreadSettings()) {
+        unsaved_ = true;  // 창을 숨길 때·끝낼 때(flushSettings)나 다음 저장 때 다시 해 본다
+        return;
+    }
     if (saveSettings(iniPath_, settings_)) {
         saveFailLogged_ = false;
-        volumeDirty_ = false;  // 볼륨도 함께 저장됐다
+        unsaved_ = false;  // 모아 둔 볼륨 등도 함께 저장됐다
     } else {
         if (!saveFailLogged_) logLine(L"설정 저장 실패: %ls", iniPath_.c_str());
         saveFailLogged_ = true;
+        unsaved_ = true;
     }
 }
 
 void MainWindow::flushSettings() {
-    // 볼륨을 휠 등으로 바꿔 끝 알림(TB_ENDTRACK) 없이 끝난 경우
-    if (volumeDirty_) saveNow();
+    // 볼륨을 휠 등으로 바꿔 끝 알림(TB_ENDTRACK) 없이 끝났거나, 앞선 저장이 실패·보류된 경우
+    if (unsaved_) saveNow();
 }
 
 // 끝낼 때 정리. 순서: 엔진 멈춤 -> 장치 알림 해제 -> 트레이 아이콘 제거 -> 기록 파일 닫기.
@@ -1189,7 +1498,7 @@ int runApp(HINSTANCE instance, const LaunchOptions& opts) {
     // 기록 파일을 먼저 열어 아래 단계의 실패도 남긴다
     const std::wstring dataDir = dataDirectory();
     logOpen(dataDir + L"\\SoundMirror-log.txt");
-    logLine(L"SoundMirror 1.0.0 시작%ls%ls (%ls)", opts.startHidden ? L" --tray" : L"",
+    logLine(L"SoundMirror " SM_VERSION_WSTR L" 시작%ls%ls (%ls)", opts.startHidden ? L" --tray" : L"",
             opts.smokeTest ? L" --smoke-test" : L"", dataDir.c_str());
 
     const HRESULT hrCom = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
@@ -1211,12 +1520,13 @@ int runApp(HINSTANCE instance, const LaunchOptions& opts) {
     bool logClosedByWindow = false;
     if (registerMainClass(instance, bigIcon, smallIcon)) {
         const std::wstring iniPath = dataDir + L"\\SoundMirror.ini";
-        AppSettings settings = loadSettings(iniPath);
+        bool settingsReadFailed = false;  // 있는데 읽지 못했다: 첫 저장 전에 원본을 보관한다
+        AppSettings settings = loadSettings(iniPath, &settingsReadFailed);
         // 고정 원본인데 ID가 비어 있으면 기본 장치 따라가기로 본다
         if (!settings.followDefaultSource && settings.sourceId.empty()) settings.followDefaultSource = true;
         settings.volumePercent = std::clamp(settings.volumePercent, 0, 100);
 
-        MainWindow window(instance, opts, iniPath, std::move(settings), smallIcon);
+        MainWindow window(instance, opts, iniPath, std::move(settings), settingsReadFailed, smallIcon);
         if (window.create()) {
             if (!opts.startHidden) window.showInitial();
             exitCode = runMessageLoop(window);
