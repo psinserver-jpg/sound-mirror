@@ -1,0 +1,145 @@
+# SoundMirror CI
+# - linux:   코어 단위 테스트(일반, ASan·UBSan)와 mingw-w64 교차 빌드
+# - windows: MSVC 빌드, 코어 테스트, GUI 스모크 테스트, exe 아티팩트(SoundMirror-msvc)
+# - e2e:     가상 출력 장치 2개를 설치하고 smtest로 실제 복사 경로를 시험한다 (실패해도 CI는 통과)
+# 액션은 actions/* 만 쓴다. 공급망 위험을 줄이려고 커밋 SHA로 고정하고 버전은 주석에 적는다.
+# run 블록 안의 스크립트는 셸이 코드 페이지 문제 없이 읽도록 ASCII만 쓴다.
+name: CI
+
+on:
+  # 태그 push는 release.yml이 맡으므로 브랜치 push만 받는다.
+  push:
+    branches: ['**']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# 같은 브랜치에 새로 push하면 이전 실행은 취소한다.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: 코어 테스트
+        run: make test
+
+      - name: 코어 테스트 (ASan, UBSan)
+        run: make test-asan
+
+      - name: mingw-w64 설치
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y g++-mingw-w64-x86-64
+
+      # posix 스레드 모델 컴파일러를 쓴다. 링크는 -static이라 결과물은 시스템 DLL만 쓴다.
+      - name: 윈도우용 교차 빌드 (mingw-w64)
+        run: make win win-tests WIN_CXX=x86_64-w64-mingw32-g++-posix WINDRES=x86_64-w64-mingw32-windres
+
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: MSVC 빌드
+        shell: cmd
+        run: build-msvc.cmd
+
+      - name: 코어 테스트 (MSVC)
+        shell: cmd
+        run: build\msvc\run_tests.exe
+
+      # GUI 앱이라 start /wait로 끝날 때까지 기다린 뒤 종료 코드를 확인한다.
+      # 기록 파일은 exe 옆에 생기고, 거기에 쓸 수 없으면 %LOCALAPPDATA%\SoundMirror에 생긴다.
+      - name: 스모크 테스트 (SoundMirror.exe --smoke-test)
+        shell: cmd
+        timeout-minutes: 3
+        run: |
+          start "" /wait build\msvc\SoundMirror.exe --smoke-test
+          set SMOKE_EXIT=%ERRORLEVEL%
+          if exist build\msvc\SoundMirror-log.txt type build\msvc\SoundMirror-log.txt
+          if exist "%LOCALAPPDATA%\SoundMirror\SoundMirror-log.txt" type "%LOCALAPPDATA%\SoundMirror\SoundMirror-log.txt"
+          echo smoke test exit code: %SMOKE_EXIT%
+          exit /b %SMOKE_EXIT%
+
+      - name: 아티팩트 올리기 (SoundMirror-msvc)
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: SoundMirror-msvc
+          path: |
+            build/msvc/SoundMirror.exe
+            build/msvc/smtest.exe
+          if-no-files-found: error
+          retention-days: 30
+
+  e2e:
+    needs: windows
+    runs-on: windows-latest
+    timeout-minutes: 30
+    # 가상 장치 드라이버 설치는 외부 요인(다운로드, 러너 이미지)에 좌우되므로 실패해도 CI 전체는 통과로 둔다.
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: 아티팩트 받기
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: SoundMirror-msvc
+          path: e2e-bin
+
+      # LABSN/sound-ci-helpers 방식으로 VB-CABLE을 설치한다. 출력 장치 2개가 생긴다.
+      - name: 가상 출력 장치 2개 설치
+        shell: powershell
+        timeout-minutes: 10
+        run: .\ci\setup-virtual-audio.ps1
+
+      # 아래 단계들은 앞 단계가 실패해도 진단을 위해 모두 돌린다.
+      - name: smtest list
+        if: ${{ !cancelled() }}
+        shell: cmd
+        timeout-minutes: 2
+        run: e2e-bin\smtest.exe list
+
+      - name: smtest e2e (997Hz 톤 복사)
+        if: ${{ !cancelled() }}
+        shell: cmd
+        timeout-minutes: 3
+        run: e2e-bin\smtest.exe e2e --source 0 --target 1 --seconds 8
+
+      - name: smtest same-device (하울링 방지)
+        if: ${{ !cancelled() }}
+        shell: cmd
+        timeout-minutes: 2
+        run: e2e-bin\smtest.exe same-device --device 0
+
+      - name: smtest volume-probe (원본 볼륨과 복사 크기, 정보용)
+        if: ${{ !cancelled() }}
+        shell: cmd
+        timeout-minutes: 3
+        run: e2e-bin\smtest.exe volume-probe --source 0 --target 1
+
+      # 장치가 있는 상태에서 GUI가 장치 목록을 채우는지 한 번 더 본다 (계획서 밖 추가 확인).
+      - name: 스모크 테스트 (가상 장치가 있을 때)
+        if: ${{ !cancelled() }}
+        shell: cmd
+        timeout-minutes: 3
+        run: |
+          start "" /wait e2e-bin\SoundMirror.exe --smoke-test
+          set SMOKE_EXIT=%ERRORLEVEL%
+          if exist e2e-bin\SoundMirror-log.txt type e2e-bin\SoundMirror-log.txt
+          echo smoke test exit code: %SMOKE_EXIT%
+          exit /b %SMOKE_EXIT%

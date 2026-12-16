@@ -24,7 +24,7 @@ APP_HDR    := $(wildcard src/app/*.h)
 TEST_HDR   := $(wildcard tests/*.h)
 
 HOST_FLAGS  := $(CXXSTD) $(WARN) -Isrc
-WIN_DEFS    := -DUNICODE -D_UNICODE -DWIN32_LEAN_AND_MEAN -DNOMINMAX
+WIN_DEFS    := -DUNICODE -D_UNICODE -DWIN32_LEAN_AND_MEAN -DNOMINMAX -D_WIN32_WINNT=0x0A00 -DWINVER=0x0A00
 WIN_FLAGS   := $(CXXSTD) -O2 $(WARN) -Wconversion $(WIN_DEFS) -municode -Isrc
 WIN_LDFLAGS := -static -static-libgcc -static-libstdc++
 WIN_LIBS    := -lole32 -luuid -lavrt -lcomctl32 -lshell32 -luser32 -lgdi32 -ladvapi32
