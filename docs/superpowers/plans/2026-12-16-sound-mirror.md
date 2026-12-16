@@ -83,22 +83,26 @@
 | 대상 라벨 | `같이 소리를 보낼 장치 (캡쳐보드 등)` |
 | 대상 미선택 | `(장치를 골라 주세요)` |
 | 없는 장치 항목 | `(연결 안 됨) %s` |
+| 같은 이름 장치 항목 | `%s [#xxxx]` · 목록에 이름이 같은 장치가 둘 이상일 때만 붙인다. xxxx는 장치 ID의 끝 4글자 |
 | 볼륨 라벨 / 값 | `보내는 소리 크기` / `%d%%` |
 | 지연 라벨 | `지연 설정` |
 | 지연 항목 | `짧게 (약 0.03초)`, `보통 (약 0.05초)`, `안정적으로 (약 0.1초)` |
 | 버튼 | `시작` / `중지` |
-| 상태 | 멈춤: `멈춤` · 시작 중: `시작하는 중…` · 동작: `동작 중 · 지연 약 %.2f초 · 끊김 %llu회` · 대기/오류: 엔진 메시지 |
+| 상태 | 멈춤: `멈춤` · 시작 중: `시작하는 중…` · 동작: `동작 중 · 지연 약 {정수}ms · 끊김 {N}회`(예: `동작 중 · 지연 약 45ms · 끊김 0회`. 지연은 ms 단위 정수. 처음 계획은 `지연 약 0.05초`처럼 초 단위였다) · 대기/오류: 엔진 메시지 |
 | 체크 1 | `프로그램을 켜면 바로 시작` |
 | 체크 2 | `윈도우 켤 때 자동 실행` |
 | 안내 | `윈도우 소리 출력은 이어폰으로 두고, '같이 소리를 보낼 장치'에서 캡쳐보드를 고르세요. 소리가 끊기면 지연 설정을 '안정적으로'로 바꿔 보세요.` |
 | 트레이 툴팁 | `SoundMirror · 동작 중` / `SoundMirror · 멈춤` / `SoundMirror · 대기 중` |
 | 트레이 메뉴 | `창 열기`, `시작` 또는 `중지`, `기록 파일 열기`, `종료` |
 | 첫 닫기 풍선 | 제목 `SoundMirror가 계속 동작 중이에요` · 본문 `창을 닫아도 여기서 계속 소리를 보내요. 끄려면 이 아이콘을 오른쪽 클릭하고 '종료'를 누르세요.` |
+| 멈춤 트레이 풍선 | 제목 `SoundMirror가 트레이에 있어요` · 본문 `지금은 소리를 보내지 않아요. 아이콘을 두 번 눌러 창을 열고 시작을 누르세요.` · 소리를 보내지 않는 채로 트레이에 있을 때 |
 | 엔진 NoTarget | `보낼 장치를 골라 주세요.` |
 | 엔진 TargetMissing | `보낼 장치가 연결되어 있지 않아요. 연결되면 자동으로 시작해요.` |
 | 엔진 SourceMissing | `원본 장치가 연결되어 있지 않아요. 연결되면 자동으로 시작해요.` |
 | 엔진 NoDefaultDevice | `윈도우 기본 출력 장치가 없어요.` |
-| 엔진 SameDevice | `원본과 보낼 장치가 같아요. 서로 다른 장치를 골라 주세요.` |
+| 엔진 SameDevice (원본 고정) | `원본과 보낼 장치가 같아요. 서로 다른 장치를 골라 주세요.` |
+| 엔진 SameDevice (원본 = 윈도우 기본 출력 장치 따라가기) | `윈도우 소리 출력이 보낼 장치와 같아졌어요. 윈도우 소리 출력을 다른 장치로 바꾸면 자동으로 다시 시작해요.` |
+| 같은 이름 장치 다시 고르기 | `같은 이름의 장치가 다른 곳에 연결돼 있어요. 목록에서 다시 골라 주세요.` · 저장된 장치 ID는 없고 이름이 같은 장치가 있지만 하나로 정할 수 없을 때. 이름(앞의 `2- ` 같은 접두어는 무시)이 같은 활성 장치가 하나뿐이면 그 장치로 저절로 다시 연결한다 |
 | 엔진 DeviceChanged | `장치가 바뀌어서 다시 연결하는 중…` |
 | 엔진 DeviceInUse | `다른 프로그램이 장치를 독점하고 있어요. 잠시 후 다시 시도해요.` |
 | 엔진 AudioServiceDown | `윈도우 오디오 서비스가 꺼져 있어요. 잠시 후 다시 시도해요.` |
@@ -268,7 +272,8 @@ class ChannelMapper { public:
      - TFL·TBL → FL 0.70710678. TFR·TBR → FR 0.70710678. TC·TFC·TBC → FL·FR 각 0.5.
      - 위치 없음 → 같은 번호의 출력도 위치 없음이면 1.0, 아니면 버린다.
      - 대상 채널(예: FL)이 출력에 없으면 그 항목은 버린다.
-  - 정규화는 하지 않는다. 클리핑은 출력 변환(`fromFloat`)이 처리한다.
+  - 정규화: 출력 채널 하나에 더해지는 이득의 합(행 합)이 1을 넘는 행이 하나라도 있으면(5.1·7.1 → 스테레오 같은 다운믹스) 행렬 전체에 0.70710678(-3dB)을 곱한다. 그런 경우에만 파이프라인이 지연 없는 피크 리미터(상한 0.98, 복귀 80ms)를 건다. 행 합이 1 이하이면 그대로 두고, 남은 클리핑은 출력 변환(`fromFloat`)이 처리한다.
+    - 처음 계획은 '정규화는 하지 않는다'였다. 적대적 리뷰(DSP-2) 뒤 바꿨다. 아래 Step 1의 5.1·7.1 기대값(`channel_map_51_to_stereo`, `channel_map_71_to_stereo`, `channel_map_process_mixes`)은 처음 계획의 값이고, 새 규칙에서는 모두 0.70710678배가 된다.
 
 - [ ] **Step 1: 실패하는 테스트 작성**
   - `channel_map_identity_stereo`: `isIdentity()`이고, `process`가 그대로 복사한다.
@@ -439,7 +444,7 @@ class MirrorPipeline { public:
 - **pushCapture(data, n, silent):**
   - `maxPacketFrames` 단위로 나눠 처리한다. `silent`이면 0으로 채운다.
   - 자리가 모자라면(`buffered + n > capacity`) 가장 오래된 것부터 버려 자리를 만든다. 이때는 세지 않는다. 넘침은 render에서 센다.
-- **render(out, n, lag):**
+- **render(out, n, lag):** (구현은 맞추는 기준과 제어기를 다시 시작하는 방법이 다르다. 문서 끝 '구현 중 바뀐 점' 1·2 참고)
   1. **흐르는 중이면 먼저 확인한다.**
      - `buffered > targetFrames + maxExtraFrames`이면:
        - `overflows++`
@@ -789,6 +794,7 @@ class TrayIcon { public: bool add(HWND hwnd, UINT callbackMsg, HICON icon, const
 **Interfaces:**
 - Consumes: Task 2·6·7·8
 - Produces: 콘솔 프로그램 `smtest.exe`(`wmain`). 종료 코드는 0 통과, 1 실패, 2 준비 실패(장치 없음 등). 출력은 ASCII 영어로 한다(CI 로그 깨짐 방지).
+  - 구현 중 종료 코드 3(건너뜀: 드라이버가 원본·대상 두 장치를 동시에 열지 못함)과 톤 진폭 계산이 바뀌었다. 문서 끝 '구현 중 바뀐 점' 3 참고.
   - `smtest list`: 활성 출력 장치마다 `번호 | 이름 | 기본 여부 | mix 형식(레이트/채널/형식) | 하드웨어 볼륨 여부`를 출력한다. 하드웨어 볼륨 여부는 `IAudioEndpointVolume::QueryHardwareSupport`로 본다.
   - `smtest e2e --source <번호|이름 일부> --target <번호|이름 일부> [--seconds 8] [--latency low|normal|stable]`
     1. 원본에 997Hz, 진폭 0.25 사인을 모든 채널로 재생하는 이벤트 방식 렌더 스레드를 띄운다.
@@ -847,7 +853,9 @@ class TrayIcon { public: bool add(HWND hwnd, UINT callbackMsg, HICON icon, const
     - `e2e`(windows-latest, needs: windows, `continue-on-error: true`):
       - 아티팩트를 받고 `ci/setup-virtual-audio.ps1`, `smtest list`를 돌린다.
       - `smtest e2e --source 0 --target 1 --seconds 8`, `smtest same-device --device 0`, `smtest volume-probe --source 0 --target 1`.
+      - 구현 중 바뀐 점: 각 smtest에 `--log e2e-logs\<명령>.log`를 주고 마지막 `if: always()` 단계에서 그 기록을 출력한다. smtest 종료 코드 3은 단계 성공으로 두고 경고를 남긴다(문서 끝 '구현 중 바뀐 점' 3 참고).
   - **`release.yml`**(tags `v*`, `permissions: contents: write`): windows-latest에서 `build-msvc.cmd`, `run_tests.exe`, smoke-test를 돌린 뒤 `gh release create %TAG% build\msvc\SoundMirror.exe --title "SoundMirror %TAG%" --notes-file docs\release-notes.md`(`GH_TOKEN: ${{ github.token }}`).
+    - 구현 중 바뀐 점: 빌드 전에 태그가 `v` + `src/app/version.h`의 `SM_VERSION_STR`과 같고, `docs/release-notes.md` 첫 줄이 `# SoundMirror <태그>`인지 확인한다. 다르면 실패로 끝낸다(BLD-3).
   - **`README.md`**(한국어):
     - 무엇인지(한 문단)와 받는 법(Releases → `SoundMirror.exe`).
     - 처음 실행할 때 SmartScreen 안내('추가 정보' → '실행'). 브라우저가 경고하면 '유지'.
@@ -872,3 +880,46 @@ class TrayIcon { public: bool add(HWND hwnd, UINT callbackMsg, HICON icon, const
 - [ ] **Step 3:** `gh repo create psinserver-jpg/sound-mirror --private --description "윈도우에서 소리를 두 출력 장치로 동시에 내보내는 프로그램 (캡쳐보드 + 이어폰)" --source . --remote origin --push`
 - [ ] **Step 4:** `gh run watch`로 CI를 확인하고, 실패하면 원인을 고쳐 push한다. `linux`, `windows`는 반드시 녹색이어야 한다. `e2e`는 결과를 확인하고, 실패하면 원인을 기록한다.
 - [ ] **Step 5:** `git tag v1.0.0 && git push origin v1.0.0` → release 워크플로가 녹색이고, `gh release view v1.0.0`에 `SoundMirror.exe`가 있어야 한다.
+
+---
+
+## 구현 중 바뀐 점
+
+위 본문은 처음 계획을 그대로 두었다. 구현하면서 계획과 다르게 만든 곳과 그 까닭을 여기 적는다. 바뀐 곳의 본문에는 이 절을 가리키는 말을 붙였다.
+
+1. **Task 6 파이프라인: 맞추는 기준.**
+   - 흐름 시작, 넘침, 다시 맞추기를 모두 "이번 render가 `need`(= `frames × nominalStep × (1 + adjust)`)만큼 꺼낸 뒤 `total` = 목표"가 되게 맞춘다. 맞춘 그 render는 보정 0(`setRatioAdjust(0)`)으로 꺼낸다.
+   - 까닭: 클럭 보정 제어기는 pull 뒤의 `total`을 잰다. 계획서 순서 그대로 pull 전 값으로 맞추면 render 한 번 분량(보통 10ms, 장치가 굶은 뒤에는 25ms)이 모자라서, 멈춤 뒤 곧바로 underrun이 나고 제어기가 가짜 오차로 출발한다. 계획서 순서로는 시뮬레이션 3개가 실패했고, 통과 여부도 seed에 따라 흔들렸다.
+2. **`DriftController::resetFill` 추가.**
+   - 넘침, 다시 맞추기, 흐름 재시작 때 `reset`(적분 0) 대신 `resetFill`을 부른다. 필터만 지금 채움으로 맞추고, 적분(지금까지 배운 클럭 차이)은 그대로 둔 채 adjust를 다시 계산한다.
+   - 까닭: 같은 두 장치라 클럭 차이는 그대로다. 적분을 지우면 적분 시간 상수(60초) 동안 다시 배우느라 채움이 비례항만큼 처진다.
+3. **적대적 리뷰(Task 12 Step 2) 뒤 고친 것.** 괄호 안은 리뷰 ID다. ID가 없는 항목은 이 문서를 고칠 때 ID를 전달받지 못한 것이다.
+   - 엔진(`src/win`):
+     - 세션 중 장치 알림이 오면 오디오 스레드에서 장치 전체를 열거하지 않고, 원본·대상 장치 상태와 기본 장치 ID만 확인한다. 입력(캡처) 장치 알림은 무시한다.
+     - 경로가 바뀔 때도 페이드아웃한다.
+     - 같은 실패로 다시 시도할 때 남기는 기록을 줄인다.
+   - 엔진·시뮬레이터 공통 `LagGuard`와 리샘플러 탭 수 (DSP-1, ENG-5, DSP-4):
+     - lag 상한은 `목표 버퍼 − 리샘플러 lookahead − 2ms`다. 상한을 넘거나, lag를 쓰는 동안 10초 안에 끊김이 두 번 나면 그 세션은 lag 0으로 돈다.
+     - 리샘플러 탭 수는 세션마다 `64 × ceil(원본 레이트 / 대상 레이트 − 0.15)`, 최대 256이다.
+   - 코어(`src/core`, `tests`):
+     - 다운믹스 정규화와 피크 리미터 (DSP-2): Task 3 규칙 참고.
+     - 시뮬레이터가 lag 치우침, 패킷 묶음 도착, `LagGuard`를 흉내 낸다.
+   - 화면(`src/app`):
+     - 상태 줄 지연을 ms 정수로 보인다(`동작 중 · 지연 약 45ms · 끊김 0회`).
+     - 원본이 윈도우 기본 출력 장치를 따라갈 때의 SameDevice 문구를 따로 둔다 (SCN-2).
+     - 이름이 같은 장치는 목록에서 ` [#xxxx]`로 구별한다. 장치 ID가 바뀌어도 이름이 같은 활성 장치가 하나뿐이면 그 장치로 다시 연결하고, 아니면 목록에서 다시 고르라고 알린다 (SCN-1).
+     - 설정 파일을 읽지 못하면 `SoundMirror.ini.bak`으로 남겨 두고 처음 설정으로 시작한다.
+     - 종료 직후 다시 실행하는 경우를 처리한다.
+     - 소리를 보내지 않는 채로 트레이에 있을 때 풍선으로 알린다.
+     - 버전 번호를 `src/app/version.h`의 `SM_VERSION_STR`에 둔다.
+     - 새 문구는 '화면 문구' 표에 반영했다.
+   - 시험 도구·CI·문서:
+     - smtest 톤 진폭 (BLD-2): e2e와 volume-probe는 대상 0번 채널의 행 이득 합(`rowGain`)으로 톤 진폭을 정한다. `toneAmp = rowGain > 0 ? min(0.25, 0.5 / rowGain) : 0.25`로 톤을 흘리고, 기대 진폭은 `toneAmp × rowGain`이다. 기대 진폭이 0.5를 넘지 않으니 클리핑이나 리미터에 닿지 않는다. 판정할 수 없어 준비 실패로 끝내는 경우는 `rowGain == 0`뿐이다. 진폭 상한은 출력 채널 가운데 행 이득 합이 가장 큰 행으로 정한다(보통 0번 행과 같다).
+     - smtest DeviceInUse 진단: e2e와 volume-probe에서 엔진이 `Running`에 이르지 못하고 코드가 `DeviceInUse`이면, 엔진을 멈추고 원본 톤이 도는 상태에서 대상에 공유 모드 렌더 스트림(`Activate` → `GetMixFormat` → `Initialize(SHARED, 0, 100ms)` → `Start`)을 따로 열어 단계마다 HRESULT를 출력한다. `AUDCLNT_E_DEVICE_IN_USE`이면 원본 톤을 멈추고 한 번 더 열어 본 뒤 `SKIP` 설명을 출력하고 종료 코드 3(건너뜀)으로 끝낸다. 대상이 열리면 SoundMirror 쪽 문제일 수 있으니 지금처럼 실패(1)다.
+     - `ci.yml`: e2e, same-device, volume-probe 단계에 `--log e2e-logs\<명령>.log`를 주고(폴더는 미리 만든다), 마지막 `if: always()` 단계에서 그 기록을 출력한다. smtest 종료 코드 3은 단계 성공으로 두고 `::warning::` 주석을 남긴다. 1, 2는 그대로 실패다.
+     - `release.yml` (BLD-3): 빌드 전에 태그가 `v` + `SM_VERSION_STR`과 같고, `docs/release-notes.md` 첫 줄이 `# SoundMirror <태그>`인지 확인한다. 다르면 실패로 끝낸다.
+     - README·릴리스 노트: 상태 줄 예시와 OBS 싱크 예시(`-45 ms`)를 새 형식으로 바꾸고, 상태 줄 안내 표에 새 문구 2개를 넣었다. SameDevice 안내와 문제 해결은 방향(기본 방향, 바꾼 방향)과 관계없이 읽히게 고쳤다 (SCN-2). 다른 포트에 꽂을 때 (SCN-1), 소리를 보내는 동안의 절전 (ENG-4, SCN-3), 다운믹스 소리 크기 (DSP-2), ` [#xxxx]` 구별, `src/app/version.h` 안내를 더했다.
+4. **해당 없음·반박된 리뷰.**
+   - BLD-1(`CHECK(true)`가 MSVC C4127 경고를 낸다): CI의 MSVC `/W4 /WX` 빌드와 109개 테스트가 통과해 해당 없다.
+   - SCN-9(README의 OBS 메뉴 이름): 검증에서 반박됐다.
+5. **만들지 않은 것.** ENG-4·SCN-3의 '쉬기' 상태(오래 무음이면 스트림을 멈춰 윈도우 자동 절전을 막지 않게 함)는 만들지 않았다. 대신 README에 소리를 보내는 동안에는 자동 절전이 안 될 수 있으니 녹화가 끝나면 트레이 메뉴에서 `중지`나 `종료`를 누르라고 적었다.

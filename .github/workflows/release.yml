@@ -24,6 +24,43 @@ jobs:
         with:
           persist-credentials: false
 
+      # 빌드 전에 태그와 버전이 맞는지 본다 (exe 버전과 릴리스 노트가 태그와 어긋난 채로 올라가지 않게).
+      # - src/app/version.h의 SM_VERSION_STR 앞에 v를 붙인 값이 태그 이름과 같아야 한다.
+      # - docs/release-notes.md 첫 줄이 "# SoundMirror <태그 이름>"이어야 한다.
+      # 다르면 실패로 끝낸다. Windows PowerShell 5.1 문법만 쓴다.
+      - name: 버전 확인 (태그, version.h, 릴리스 노트)
+        shell: powershell
+        run: |
+          $tag = $env:GITHUB_REF_NAME
+          $versionFile = 'src\app\version.h'
+          $notesFile = 'docs\release-notes.md'
+          if (-not (Test-Path -LiteralPath $versionFile)) {
+            Write-Host "::error::$versionFile not found"
+            exit 1
+          }
+          $header = Get-Content -LiteralPath $versionFile -Raw -Encoding UTF8
+          $found = [regex]::Match($header, '#define\s+SM_VERSION_STR\s+"([0-9.]+)"')
+          if (-not $found.Success) {
+            Write-Host "::error::SM_VERSION_STR not found in $versionFile"
+            exit 1
+          }
+          $version = 'v' + $found.Groups[1].Value
+          if ($version -cne $tag) {
+            Write-Host ('::error::Tag {0} does not match SM_VERSION_STR in {1} ({2})' -f $tag, $versionFile, $version)
+            exit 1
+          }
+          if (-not (Test-Path -LiteralPath $notesFile)) {
+            Write-Host "::error::$notesFile not found"
+            exit 1
+          }
+          $firstLine = Get-Content -LiteralPath $notesFile -TotalCount 1 -Encoding UTF8
+          $expected = '# SoundMirror ' + $tag
+          if ($firstLine -cne $expected) {
+            Write-Host ('::error::First line of {0} is "{1}" but must be "{2}"' -f $notesFile, $firstLine, $expected)
+            exit 1
+          }
+          Write-Host ('OK: tag {0} = SM_VERSION_STR {1}, release notes start with "{2}"' -f $tag, $version, $firstLine)
+
       - name: MSVC 빌드
         shell: cmd
         run: build-msvc.cmd

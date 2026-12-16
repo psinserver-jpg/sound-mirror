@@ -1,7 +1,8 @@
 # SoundMirror CI
 # - linux:   코어 단위 테스트(일반, ASan·UBSan)와 mingw-w64 교차 빌드
 # - windows: MSVC 빌드, 코어 테스트, GUI 스모크 테스트, exe 아티팩트(SoundMirror-msvc)
-# - e2e:     가상 출력 장치 2개를 설치하고 smtest로 실제 복사 경로를 시험한다 (실패해도 CI는 통과)
+# - e2e:     가상 출력 장치 2개를 설치하고 smtest로 실제 복사 경로를 시험한다 (실패해도 CI는 통과).
+#            smtest가 3(건너뜀)으로 끝나면 단계는 성공으로 두고 경고만 남긴다.
 # 액션은 actions/* 만 쓴다. 공급망 위험을 줄이려고 커밋 SHA로 고정하고 버전은 주석에 적는다.
 # run 블록 안의 스크립트는 셸이 코드 페이지 문제 없이 읽도록 ASCII만 쓴다.
 name: CI
@@ -101,6 +102,11 @@ jobs:
           name: SoundMirror-msvc
           path: e2e-bin
 
+      # smtest --log가 엔진 기록을 남길 폴더. smtest는 폴더를 만들지 않으므로 미리 만든다.
+      - name: 기록 폴더 만들기 (e2e-logs)
+        shell: cmd
+        run: mkdir e2e-logs
+
       # LABSN/sound-ci-helpers 방식으로 VB-CABLE을 설치한다. 출력 장치 2개가 생긴다.
       - name: 가상 출력 장치 2개 설치
         shell: powershell
@@ -114,23 +120,37 @@ jobs:
         timeout-minutes: 2
         run: e2e-bin\smtest.exe list
 
+      # 종료 코드 3은 '건너뜀'이다. 엔진이 DeviceInUse로 시작하지 못했고, 원본에서 소리가 나는 동안 대상에
+      # 평범한 렌더 스트림도 열리지 않았다는 뜻이다 (드라이버가 두 장치를 동시에 열지 못함. 예: VB-CABLE의
+      # 두 출력 장치는 케이블 하나다). SoundMirror 실패가 아니므로 단계는 성공으로 두고 경고만 남긴다.
+      # 1(실패)과 2(준비 실패)는 그대로 단계 실패다.
       - name: smtest e2e (997Hz 톤 복사)
         if: ${{ !cancelled() }}
         shell: cmd
         timeout-minutes: 3
-        run: e2e-bin\smtest.exe e2e --source 0 --target 1 --seconds 8
+        run: |
+          e2e-bin\smtest.exe e2e --source 0 --target 1 --seconds 8 --log e2e-logs\e2e.log
+          set SMTEST_EXIT=%ERRORLEVEL%
+          if "%SMTEST_EXIT%"=="3" echo ::warning title=smtest e2e skipped::The virtual audio driver cannot run the source and target endpoints at the same time, so the copy path was not tested. See the step log.
+          if "%SMTEST_EXIT%"=="3" exit /b 0
+          exit /b %SMTEST_EXIT%
 
       - name: smtest same-device (하울링 방지)
         if: ${{ !cancelled() }}
         shell: cmd
         timeout-minutes: 2
-        run: e2e-bin\smtest.exe same-device --device 0
+        run: e2e-bin\smtest.exe same-device --device 0 --log e2e-logs\same-device.log
 
       - name: smtest volume-probe (원본 볼륨과 복사 크기, 정보용)
         if: ${{ !cancelled() }}
         shell: cmd
         timeout-minutes: 3
-        run: e2e-bin\smtest.exe volume-probe --source 0 --target 1
+        run: |
+          e2e-bin\smtest.exe volume-probe --source 0 --target 1 --log e2e-logs\volume-probe.log
+          set SMTEST_EXIT=%ERRORLEVEL%
+          if "%SMTEST_EXIT%"=="3" echo ::warning title=smtest volume-probe skipped::The virtual audio driver cannot run the source and target endpoints at the same time, so the volume was not probed. See the step log.
+          if "%SMTEST_EXIT%"=="3" exit /b 0
+          exit /b %SMTEST_EXIT%
 
       # 장치가 있는 상태에서 GUI가 장치 목록을 채우는지 한 번 더 본다 (계획서 밖 추가 확인).
       - name: 스모크 테스트 (가상 장치가 있을 때)
@@ -143,3 +163,15 @@ jobs:
           if exist e2e-bin\SoundMirror-log.txt type e2e-bin\SoundMirror-log.txt
           echo smoke test exit code: %SMOKE_EXIT%
           exit /b %SMOKE_EXIT%
+
+      # smtest --log로 남긴 엔진 기록(어느 단계가 어떤 HRESULT로 실패했는지)을 출력한다.
+      # 앞 단계가 실패하거나 취소돼도 돌고, 기록이 없어도 성공으로 끝난다.
+      - name: smtest 기록 출력 (e2e-logs)
+        if: always()
+        shell: cmd
+        run: |
+          for %%F in (e2e-logs\*.log) do (
+            echo ===== %%F =====
+            type "%%F"
+          )
+          exit /b 0

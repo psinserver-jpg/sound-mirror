@@ -5,13 +5,16 @@
 //       활성 출력 장치마다 번호 | 이름 | 기본 여부 | mix 형식 | 하드웨어 볼륨 여부
 //   smtest e2e --source <번호|이름 일부> --target <번호|이름 일부> [--seconds 8] [--latency low|normal|stable]
 //       원본에 997Hz 톤을 재생하고 엔진을 돌린 뒤, 대상 장치를 루프백으로 녹음해 진폭·끊김·SNR을 판정한다.
+//       엔진이 DeviceInUse로 Running에 이르지 못하면 대상에 평범한 렌더 스트림을 따로 열어 원인을 가린다.
 //   smtest same-device --device <번호|이름 일부>
 //       원본=대상으로 시작하면 2초 안에 Waiting/SameDevice가 되고, 하울링(루프백 소리)이 없어야 한다.
 //   smtest volume-probe --source <…> --target <…>
 //       원본 장치 볼륨(1.0, 0.5)에 따라 대상에서 잰 레벨이 얼마나 바뀌는지 출력한다 (정보용).
 //   공통 선택 인자: --log <파일>  엔진 기록(logLine)을 그 파일에 남긴다.
 //
-// 종료 코드: 0 통과, 1 실패, 2 준비 실패(장치 없음, 인자 오류 등). volume-probe는 인자 오류가 아니면 항상 0.
+// 종료 코드: 0 통과, 1 실패, 2 준비 실패(장치 없음, 인자 오류 등),
+//            3 건너뜀(드라이버가 원본·대상 두 출력 장치를 동시에 열지 못해 이 조합으로는 시험할 수 없음).
+//            volume-probe는 인자 오류가 아니면 0이다 (건너뛰면 3).
 // 출력은 CI 로그가 깨지지 않게 ASCII 영어로만 한다 (장치 이름의 ASCII 밖 글자는 '?'로 바꾼다).
 //
 // 장치 형식이 무엇이든(float/정수, 채널 수, 샘플레이트) 동작하도록 톤 재생과 녹음은 각 장치의
@@ -53,17 +56,20 @@ using sm::ComPtr;
 constexpr int kExitPass = 0;
 constexpr int kExitFail = 1;
 constexpr int kExitSetup = 2;
+constexpr int kExitSkip = 3;  // 건너뜀: 드라이버가 원본·대상 두 장치를 동시에 열지 못한다 (SoundMirror 실패 아님)
 
 constexpr double kPi = 3.14159265358979323846;
 constexpr double kTwoPi = 2.0 * kPi;
 
-constexpr double kToneHz = 997.0;      // 1kHz·샘플레이트와 딱 맞아떨어지지 않게 고른 시험 톤
-constexpr double kToneAmp = 0.25;      // 원본 모든 채널에 재생하는 진폭
-constexpr double kSeedAmp = 0.05;      // same-device: 하울링을 일으킬 씨앗 소리의 진폭
-constexpr double kSeedSeconds = 0.3;   // same-device: 씨앗 소리 길이 (그 뒤로는 무음을 계속 낸다)
+constexpr double kToneHz = 997.0;        // 1kHz·샘플레이트와 딱 맞아떨어지지 않게 고른 시험 톤
+constexpr double kToneAmp = 0.25;        // 원본 모든 채널에 재생하는 진폭 (대상 채널이 넘치면 줄인다)
+constexpr double kMaxExpectedAmp = 0.5;  // 대상 채널이 받는 톤 진폭의 상한 (다운믹스 합이 커도 잘리지 않게)
+constexpr double kSeedAmp = 0.05;        // same-device: 하울링을 일으킬 씨앗 소리의 진폭
+constexpr double kSeedSeconds = 0.3;     // same-device: 씨앗 소리 길이 (그 뒤로는 무음을 계속 낸다)
 
 constexpr REFERENCE_TIME kToneBufferHns = 1000000;      // 톤 렌더 버퍼 100ms
 constexpr REFERENCE_TIME kCaptureBufferHns = 10000000;  // 루프백 녹음 버퍼 1초 (폴링이 늦어도 넘치지 않게)
+constexpr REFERENCE_TIME kProbeBufferHns = 1000000;     // DeviceInUse 진단용 렌더 버퍼 100ms
 
 constexpr double kRunTimeoutSec = 10.0;       // 엔진이 Running이 되기를 기다리는 최대 시간
 constexpr double kSettleSec = 1.5;            // Running 뒤 녹음 시작 전까지 기다리는 시간
@@ -234,7 +240,10 @@ void printUsage() {
         "  smtest volume-probe --source <index|name part> --target <index|name part>\n"
         "  option for every command: --log <file>  (engine log lines go to this file)\n"
         "  index = number shown by 'smtest list'; name part matches case-insensitively\n"
-        "exit code: 0 pass, 1 fail, 2 setup failure (volume-probe: always 0 unless arguments are wrong)\n");
+        "exit code: 0 pass, 1 fail, 2 setup failure,\n"
+        "  3 skipped (the driver cannot run the source and target at the same time,\n"
+        "    e.g. two endpoints of one virtual cable; not a SoundMirror failure)\n"
+        "  volume-probe: 0 unless arguments are wrong (3 when skipped)\n");
 }
 
 bool parseOptions(int argc, wchar_t** argv, Options* opt) {
@@ -401,6 +410,38 @@ std::string describeMix(const MixInfo& mix) {
 
 void printDevice(const char* role, int index, const sm::RenderDeviceInfo& info, const MixInfo& mix) {
     std::printf("  %s: [%d] %s | %s\n", role, index, ascii(info.name).c_str(), describeMix(mix).c_str());
+}
+
+// ---------------------------------------------------------------- 톤 진폭
+
+// 원본 모든 채널에 같은 톤을 낼 때 대상 채널이 받는 이득 (채널 매핑 행의 합).
+// 채널 배치가 같으면 1이고, 5.1 -> 스테레오처럼 다운믹스하면 1보다 클 수 있다.
+struct ToneGains {
+    double row0 = 0.0;     // 대상 0번 채널 (판정하는 채널)
+    double rowPeak = 0.0;  // 대상 채널 가운데 가장 큰 값
+};
+
+ToneGains toneGainsFor(const sm::StreamFormat& src, const sm::StreamFormat& dst) {
+    sm::ChannelMapper mapper;
+    mapper.configure(src.channels, src.channelMask, dst.channels, dst.channelMask);
+    ToneGains gains;
+    for (uint16_t outCh = 0; outCh < mapper.outChannels(); ++outCh) {
+        double sum = 0.0;
+        for (uint16_t inCh = 0; inCh < mapper.inChannels(); ++inCh) {
+            sum += static_cast<double>(mapper.gain(outCh, inCh));
+        }
+        if (outCh == 0) gains.row0 = sum;
+        gains.rowPeak = std::max(gains.rowPeak, sum);
+    }
+    return gains;
+}
+
+// 톤 진폭: 어느 대상 채널도 kMaxExpectedAmp를 넘지 않게 줄인다.
+// 16채널 -> 2채널처럼 행 합이 크면 0.25 그대로는 대상에서 잘려 판정할 수 없다.
+// 0번 채널이 아니라 가장 큰 채널에 맞추는 것은, 다른 채널이 넘쳐 출력 리미터가 걸려도
+// 판정하는 0번 채널이 함께 줄지 않게 하려는 것이다 (보통은 0번 채널이 가장 크다).
+double toneAmpFor(const ToneGains& gains) {
+    return gains.rowPeak > 0.0 ? std::min(kToneAmp, kMaxExpectedAmp / gains.rowPeak) : kToneAmp;
 }
 
 // ---------------------------------------------------------------- 장치 볼륨
@@ -709,6 +750,80 @@ bool waitForRunning(sm::MirrorEngine& engine, double timeoutSec, sm::EngineStatu
         if (g_abort.load() || nowSeconds() >= until) return false;
         Sleep(10);
     }
+}
+
+// ---------------------------------------------------------------- DeviceInUse 진단
+
+// 진단 단계 하나의 결과를 출력하고 엔진 기록에도 남긴다
+void printProbeStep(const wchar_t* label, const wchar_t* step, HRESULT hr) {
+    if (hr == S_OK) {
+        std::printf("    %-28s: ok\n", ascii(step).c_str());
+    } else {
+        std::printf("    %-28s: %s\n", ascii(step).c_str(), hrString(hr).c_str());
+    }
+    sm::logLine(L"smtest: probe (%ls) %ls: %ls", label, step, sm::hrText(hr).c_str());
+}
+
+// 장치에 평범한 공유 모드 렌더 스트림을 열고 시작해 본다: Activate -> GetMixFormat -> Initialize(SHARED, 0, 100ms)
+// -> Start. 단계마다 결과를 출력하고, 처음 실패한 단계의 HRESULT를 돌려준다 (모두 되면 S_OK).
+// 버퍼에 아무것도 쓰지 않고 시작하므로 무음이 나가고, 시작되면 바로 멈추고 닫는다.
+HRESULT probeRenderStream(IMMDevice* device, const wchar_t* label) {
+    std::printf("  %s:\n", ascii(label).c_str());
+    ComPtr<IAudioClient> client;
+    HRESULT hr = device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(client.put()));
+    printProbeStep(label, L"Activate(IAudioClient)", hr);
+    if (FAILED(hr)) return hr;
+    WAVEFORMATEX* mix = nullptr;
+    hr = client->GetMixFormat(&mix);
+    if (SUCCEEDED(hr) && mix == nullptr) hr = E_POINTER;
+    printProbeStep(label, L"GetMixFormat", hr);
+    if (FAILED(hr)) return hr;
+    hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, 0, kProbeBufferHns, 0, mix, nullptr);
+    CoTaskMemFree(mix);
+    printProbeStep(label, L"Initialize(shared, 100 ms)", hr);
+    if (FAILED(hr)) return hr;
+    hr = client->Start();
+    printProbeStep(label, L"Start", hr);
+    if (FAILED(hr)) return hr;
+    client->Stop();
+    return S_OK;
+}
+
+// 엔진이 DeviceInUse로 Running에 이르지 못했을 때 원인을 가린다. 엔진을 멈춘 뒤에 부른다
+// (다시 시도하는 엔진의 스트림이 끼지 않게). 원본에서 톤이 도는 채로 대상에 평범한 렌더 스트림을 열어 본다.
+// - 대상도 AUDCLNT_E_DEVICE_IN_USE: 드라이버가 두 장치를 동시에 열지 못한다 (예: VB-CABLE의 두 출력 장치는
+//   케이블 하나라 한쪽만 열린다). 톤을 멈추고 대상만 한 번 더 열어 설명을 고른 뒤 true (건너뜀).
+// - 대상이 열리거나 다른 오류: SoundMirror 쪽 문제일 수 있으므로 false (실패로 둔다).
+bool deviceInUseIsDriverLimit(IMMDevice* target, ToneRenderer* tone) {
+    std::printf("diagnosis: the engine reported DeviceInUse; opening a plain shared-mode render stream on the "
+                "target\n");
+    sm::logLine(L"smtest: DeviceInUse diagnosis - plain shared-mode render stream on the target");
+    const HRESULT withTone = probeRenderStream(target, L"target while the source tone plays");
+    if (withTone != AUDCLNT_E_DEVICE_IN_USE) {
+        if (SUCCEEDED(withTone)) {
+            std::printf("  the target opens while the source plays, so DeviceInUse came from SoundMirror's own "
+                        "streams (see the engine log)\n");
+        } else {
+            std::printf("  the target failed with another error, so the cause of DeviceInUse is unclear\n");
+        }
+        return false;
+    }
+    tone->stop();
+    const HRESULT alone = probeRenderStream(target, L"target with the source tone stopped");
+    if (SUCCEEDED(alone)) {
+        std::printf("SKIP: this driver cannot run both endpoints at the same time. The target opens alone but not "
+                    "while the source plays (for example two endpoints of one virtual cable), so the copy path "
+                    "cannot be tested with this device pair. This is not a SoundMirror failure.\n");
+    } else if (alone == AUDCLNT_E_DEVICE_IN_USE) {
+        std::printf("SKIP: the target is in use even with the source tone stopped; another program may hold it in "
+                    "exclusive mode. The copy path cannot be tested with this device pair.\n");
+    } else {
+        std::printf("SKIP: the target is in use while the source plays, and with the source tone stopped it failed "
+                    "with %s. The copy path cannot be tested with this device pair.\n",
+                    hrString(alone).c_str());
+    }
+    sm::logLine(L"smtest: skipped - the target cannot be opened while the source plays");
+    return true;
 }
 
 // ---------------------------------------------------------------- 루프백 녹음
@@ -1140,20 +1255,22 @@ int cmdE2e(const Options& opt) {
     }
 
     // 원본 모든 채널에 같은 톤을 내므로, 대상 0번 채널에는 채널 매핑 0번 행의 합만큼 들어간다.
-    // (채널 배치가 같으면 1이라 기대 진폭은 0.25. 5.1 -> 스테레오처럼 다운믹스하면 더 커진다)
-    sm::ChannelMapper mapper;
-    mapper.configure(srcMix.format.channels, srcMix.format.channelMask, dstMix.format.channels,
-                     dstMix.format.channelMask);
-    double rowGain = 0.0;
-    for (uint16_t c = 0; c < mapper.inChannels(); ++c) rowGain += static_cast<double>(mapper.gain(0, c));
-    const double expectedAmp = kToneAmp * rowGain;
-    std::printf("  tone %.0f Hz amplitude %.2f on every source channel; expected at target ch0 %.4f "
+    // (채널 배치가 같으면 1이라 기대 진폭은 0.25. 5.1 -> 스테레오처럼 다운믹스하면 더 커질 수 있다)
+    // 합이 커도 대상에서 잘리지 않게 톤 진폭을 줄이므로, 판정할 수 없는 것은 0번 채널에 아무것도 안 갈 때뿐이다.
+    const ToneGains gains = toneGainsFor(srcMix.format, dstMix.format);
+    const double toneAmp = toneAmpFor(gains);
+    const double expectedAmp = toneAmp * gains.row0;
+    std::printf("  tone %.0f Hz amplitude %.4f on every source channel; expected at target ch0 %.4f "
                 "(channel map gain %.4f)\n",
-                kToneHz, kToneAmp, expectedAmp, rowGain);
+                kToneHz, toneAmp, expectedAmp, gains.row0);
+    if (gains.rowPeak > gains.row0) {
+        std::printf("  largest target channel gain %.4f (tone lowered so no target channel exceeds %.2f)\n",
+                    gains.rowPeak, kMaxExpectedAmp);
+    }
     std::printf("  latency %s, record %.1f s after %.1f s settle\n", latencyName(opt.latency), opt.seconds,
                 kSettleSec);
-    if (!(expectedAmp >= 0.01 && expectedAmp <= 0.95)) {
-        std::printf("ERROR: with these channel layouts target ch0 gets amplitude %.4f; cannot judge\n", expectedAmp);
+    if (!(gains.row0 > 0.0)) {
+        std::printf("ERROR: with these channel layouts target ch0 gets nothing from the source; cannot judge\n");
         return kExitSetup;
     }
 
@@ -1164,7 +1281,7 @@ int cmdE2e(const Options& opt) {
     normalizeVolume("target", dstDev.get(), &dstVolume);
 
     ToneRenderer tone;
-    hr = tone.start(src.id, kToneHz, kToneAmp, 0.0);
+    hr = tone.start(src.id, kToneHz, toneAmp, 0.0);
     if (FAILED(hr)) {
         printError("cannot play the tone on the source device", hr);
         return kExitSetup;
@@ -1187,7 +1304,18 @@ int cmdE2e(const Options& opt) {
         }
         std::printf("%s engine did not reach Running within %.0f s (state %s, code %s)\n", mark(false),
                     kRunTimeoutSec, stateName(status.state), codeName(status.code));
-        std::printf("  hint: add --log <file> to keep the engine log (HRESULT details)\n");
+        if (status.code == sm::EngineCode::DeviceInUse) {
+            engine.stop();
+            if (deviceInUseIsDriverLimit(dstDev.get(), &tone)) {
+                std::printf("RESULT: SKIP\n");
+                return kExitSkip;
+            }
+        }
+        if (opt.logPath.empty()) {
+            std::printf("  hint: add --log <file> to keep the engine log (HRESULT details)\n");
+        } else {
+            std::printf("  engine log: %s\n", ascii(opt.logPath).c_str());
+        }
         std::printf("RESULT: FAIL\n");
         return kExitFail;
     }
@@ -1432,8 +1560,9 @@ int cmdSameDevice(const Options& opt) {
 // ---------------------------------------------------------------- smtest volume-probe
 
 // 원본 장치 볼륨이 루프백(=대상으로 가는 소리)에 영향을 주는지 잰다. 정보용이라 인자 오류가 아니면 0으로 끝난다.
+// 다만 드라이버가 두 장치를 동시에 열지 못해 잴 수 없으면 e2e처럼 3(건너뜀)으로 끝난다.
 int cmdVolumeProbe(const Options& opt) {
-    std::printf("smtest volume-probe (informational, always exits 0)\n");
+    std::printf("smtest volume-probe (informational, exits 0; 3 when the device pair cannot run together)\n");
     DeviceSet set;
     if (!loadDevices(&set)) return kExitPass;
     const int srcIndex = selectDevice(set.devices, opt.source, "source");
@@ -1453,8 +1582,25 @@ int cmdVolumeProbe(const Options& opt) {
         printError("cannot open device", hr);
         return kExitPass;
     }
-    printDevice("source", srcIndex, src, readMixFormat(srcDev.get()));
-    printDevice("target", dstIndex, dst, readMixFormat(dstDev.get()));
+    const MixInfo srcMix = readMixFormat(srcDev.get());
+    const MixInfo dstMix = readMixFormat(dstDev.get());
+    printDevice("source", srcIndex, src, srcMix);
+    printDevice("target", dstIndex, dst, dstMix);
+
+    // e2e와 같은 톤 진폭: 다운믹스 합이 커도 대상 채널이 넘치지 않게 줄인다.
+    // 넘쳐서 잘리면 볼륨 1.0의 레벨이 낮게 재져 두 측정의 차이가 틀어진다. 형식을 모르면 기본 진폭으로 둔다
+    // (그때는 엔진도 시작하지 못한다).
+    double toneAmp = kToneAmp;
+    if (srcMix.supported && dstMix.supported) {
+        const ToneGains gains = toneGainsFor(srcMix.format, dstMix.format);
+        if (!(gains.row0 > 0.0)) {
+            std::printf("target ch0 gets nothing from the source with these channel layouts; nothing to measure\n");
+            return kExitPass;
+        }
+        toneAmp = toneAmpFor(gains);
+        std::printf("  tone %.0f Hz amplitude %.4f on every source channel (target ch0 channel map gain %.4f)\n",
+                    kToneHz, toneAmp, gains.row0);
+    }
 
     EndpointVolume srcVolume;
     hr = srcVolume.open(srcDev.get());
@@ -1470,7 +1616,7 @@ int cmdVolumeProbe(const Options& opt) {
     normalizeVolume("target", dstDev.get(), &dstVolume);
 
     ToneRenderer tone;
-    hr = tone.start(src.id, kToneHz, kToneAmp, 0.0);
+    hr = tone.start(src.id, kToneHz, toneAmp, 0.0);
     if (FAILED(hr)) {
         printError("cannot play the tone on the source device", hr);
         return kExitPass;
@@ -1487,6 +1633,13 @@ int cmdVolumeProbe(const Options& opt) {
     if (!waitForRunning(engine, kRunTimeoutSec, &status)) {
         std::printf("engine did not reach Running (state %s, code %s); nothing to measure\n",
                     stateName(status.state), codeName(status.code));
+        if (!g_abort.load() && status.code == sm::EngineCode::DeviceInUse) {
+            engine.stop();
+            if (deviceInUseIsDriverLimit(dstDev.get(), &tone)) {
+                std::printf("RESULT: SKIP\n");
+                return kExitSkip;
+            }
+        }
         return kExitPass;
     }
     auto idle = [] {};
