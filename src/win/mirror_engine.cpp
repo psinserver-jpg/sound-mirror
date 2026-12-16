@@ -9,9 +9,14 @@
 //
 // 오디오 루프(세션의 렌더 이벤트 처리) 안에서는 메모리 할당, 파일 쓰기(로그), 기다리는 잠금을 하지 않는다.
 // 루프 안에서 생긴 일(캡처 지연 끔, 무음 유지 실패)은 Session에 적어 두었다가 세션을 닫을 때 기록한다.
-// 예외: 장치 변경 알림(wake)을 받았을 때는 이 세션의 두 장치가 아직 활성인지와, 원본이 '기본 장치 따라가기'면
-// 지금 기본 출력 장치 ID를 읽는다(드문 경로라 기본 장치 ID 문자열의 할당을 허용). 장치 목록 전체는 읽지 않는다.
-// 경로가 바뀌었으면 세션을 끝내고, 바깥 루프가 장치 목록으로 다시 판단한다.
+// 예외 (드문 경로):
+//   - 장치 변경 알림(wake)을 받았을 때는 이 세션의 두 장치가 아직 활성인지와, 원본이 '기본 장치 따라가기'면
+//     지금 기본 출력 장치 ID를 읽는다(기본 장치 ID 문자열의 할당을 허용). 장치 목록 전체는 읽지 않는다.
+//     경로가 바뀌었으면 세션을 끝내고, 바깥 루프가 장치 목록으로 다시 판단한다.
+//   - 원본 쪽 단계(캡처 비우기, 무음 유지)가 장치 없음 오류로 실패하면(원본을 뽑음) 대상 장치가 아직 활성인지
+//     읽는다(GetState). 활성이면 파이프라인에 남은 소리로 페이드아웃한 뒤 세션을 끝낸다.
+//   - 조용한 재시도로 연 세션은 Running을 처음 알린 주기 직후에 미뤄 둔 열기 기록을 남긴다(세션마다 한 번).
+//     그때 파이프라인은 보통 아직 priming(목표 채움을 모으는 중)이라 대상에는 무음이 나간다.
 #include "win/mirror_engine.h"
 
 #include <windows.h>
@@ -263,6 +268,7 @@ enum class SessionEnd { Stopped, RouteChanged, Failed };
 enum class WakeCheck {
     Same,        // 그대로: 세션을 이어 간다
     Changed,     // 원본이 비활성이 됐거나 기본 장치가 바뀌었다: 페이드아웃 후 끝낸다
+                 // (원본이 빠졌으면 원본 쪽 단계를 건너뛰고 파이프라인에 남은 소리로 페이드아웃한다)
     TargetGone,  // 대상이 비활성이 됐다: 재생할 곳이 없으니 페이드아웃 없이 끝낸다
 };
 
@@ -330,6 +336,9 @@ struct Session {
     // 대상 렌더
     bool firstRenderEvent = true;
     bool fadingOut = false;       // 세션을 끝내는 페이드아웃 중이면 사용자 볼륨을 적용하지 않는다
+    // 원본 쪽 단계(캡처 비우기, 캡처 지연, 무음 유지) 실패 (endPeriodOnSourceFailure가 정한다)
+    bool sourceFailed = false;    // 페이드아웃 중이 아닐 때 실패해 주기를 끝냈다 (pumpSession이 페이드아웃할지 본다)
+    bool sourceGone = false;      // 페이드아웃 중에 실패했다: 이 뒤로는 원본 쪽 단계를 건너뛰고 남은 소리만 쓴다
     float appliedVolume = 1.0f;
     UINT32 lastPadding = 0;       // 마지막 주기에서 쓰기 전 padding
     UINT32 lastWritten = 0;       // 마지막 주기에서 쓴 프레임 수
@@ -341,10 +350,11 @@ struct Session {
     std::wstring targetName;
     std::wstring retiredMessage;  // 비어 있다. 지난 상태 문구와 바꿔치기하고, 세션이 끝날 때 풀린다
 
-    // 기록: 조용한 재시도면 열기 기록을 바로 쓰지 않고 여기 만들어 둔다
-    // (세션을 닫을 때나 열다가 실패했을 때 남기거나 버린다)
+    // 기록: 조용한 재시도면 열기 기록을 바로 쓰지 않고 여기 만들어 둔다 (Running이 되면 pumpSession이
+    // 한 번 남기고, 아니면 세션을 닫을 때나 열다가 실패했을 때 남기거나 버린다)
     bool quietOpen = false;
     std::vector<std::wstring> deferredLog;
+    bool deferredWritten = false;  // Running이 된 뒤 pumpSession이 남겼다 (closeSession은 다시 남기지 않는다)
 
     const wchar_t* failStep = L"";  // 실패한 단계 (문자열 리터럴)
 };
@@ -363,9 +373,23 @@ void logSessionOpen(Session& s, const wchar_t* fmt, ...) {
     }
 }
 
-// 미뤄 둔 세션 열기 기록을 남긴다. 머리 줄은 부르는 쪽이 먼저 남긴다 (오디오 루프 밖에서만 부른다).
+// 미뤄 둔 세션 열기 기록을 남긴다. 머리 줄은 부르는 쪽이 먼저 남긴다. 오디오 루프 밖에서 부르고,
+// 예외로 pumpSession이 조용한 재시도 세션이 Running을 처음 알린 주기 직후에 한 번 부른다 (파일 머리 주석 참고).
 void writeDeferredLog(const Session& s) {
     for (const std::wstring& line : s.deferredLog) logLine(L"%ls", line.c_str());
+}
+
+// 원본 쪽 단계(캡처 비우기, 캡처 지연, 무음 유지)가 실패했을 때 할 일을 정한다. 주기를 끝내야 하면 true.
+// 페이드아웃 중이면 원본이 빠진 것으로 보고(sourceGone) false: 남은 원본 단계를 건너뛰고 대상 쓰기로 간다.
+// 이때 failStep은 건드리지 않는다. 아니면 failStep을 남기고 sourceFailed를 켠다 (pumpSession이 페이드아웃할지 본다).
+bool endPeriodOnSourceFailure(Session& s, const wchar_t* step) {
+    if (s.fadingOut) {
+        s.sourceGone = true;
+        return false;
+    }
+    s.failStep = step;
+    s.sourceFailed = true;
+    return true;
 }
 
 }  // namespace
@@ -432,6 +456,7 @@ struct MirrorEngine::Run {
     bool routeLogged_ = false;      // 같은 대기 이유를 매번 기록하지 않으려고 기억한다
     RouteDecision lastRoute_;
     // 재시도 루프의 세션 기록 줄이기 (quietRetry, runSession, closeSession). Running에 이른 세션이 끝나면 지운다.
+    // 아래 두 플래그는 경로 대기·열거자 실패에서도 지운다 (시도가 끊겼으니 다음 시도는 조용한 재시도가 아니다).
     bool prevAttemptFailedEarly_ = false;  // 직전 세션 시도가 Running에 이르지 못하고 오류로 끝났다
     bool prevAttemptSessionFailed_ = false;  // 그중 연 뒤에 끝났다 (그 실패가 아래 sessionFail*에 있다)
     std::wstring prevAttemptSourceId_;     // 직전 세션 시도의 원본·대상 ID
@@ -610,6 +635,9 @@ void MirrorEngine::Run::serviceLoop() {
             const FailurePlan plan = planForFailure(hrEnum);
             setState(plan.state, plan.code, hrEnum, std::wstring(), std::wstring());
             logFailure(hrEnum, L"장치 열거자 만들기");
+            // 세션 시도가 끊겼다: 다음 시도는 조용한 재시도로 보지 않는다 (그 기록을 바로 남긴다)
+            prevAttemptFailedEarly_ = false;
+            prevAttemptSessionFailed_ = false;
             waitControl(plan.waitMs);
             continue;
         }
@@ -619,6 +647,9 @@ void MirrorEngine::Run::serviceLoop() {
             setState(EngineState::Waiting, codeForRoute(route.decision.status), S_OK, route.sourceName,
                      route.targetName);
             logRouteWaiting(route.decision);
+            // 경로를 기다리는 동안(장치를 뽑았다 꽂는 등) 세션 시도가 끊겼다: 다음 시도는 조용한 재시도로 보지 않는다
+            prevAttemptFailedEarly_ = false;
+            prevAttemptSessionFailed_ = false;
             waitControl(kRouteRetryMs);  // stop이나 wake가 오면 바로 깬다
             continue;
         }
@@ -663,7 +694,8 @@ SessionOutcome MirrorEngine::Run::runSession(IMMDeviceEnumerator* e, const Route
 }
 
 // 조용한 재시도: 직전 시도가 Running에 이르지 못하고 오류로 끝났고 이번 원본·대상 ID가 같으면, 이번 세션의
-// 열기 기록은 바로 쓰지 않고 Session에 만들어 둔다 (closeSession이나 runSession이 남기거나 버린다).
+// 열기 기록은 바로 쓰지 않고 Session에 만들어 둔다 (Running이 되면 pumpSession이 남기고, 아니면 closeSession이나
+// runSession이 남기거나 버린다). 직전 시도와 이번 시도 사이에 경로 대기나 열거자 실패가 있었으면 조용히 하지 않는다.
 // 단, 직전 시도가 연 뒤에 끝난 세션 실패였고 이번에도 같은 실패로 끝나면 kFailLogEvery번째가 되는 시도는
 // closeSession이 남기므로 평소처럼 바로 쓴다. (직전이 열기 실패면 반복 횟수가 늘지 않으므로 이 예외를 두지 않는다.
 // 그러지 않으면 횟수가 kFailLogEvery번째 바로 앞에 멈춘 채 열기 실패가 이어질 때 매번 바로 쓰게 된다.)
@@ -901,7 +933,29 @@ SessionOutcome MirrorEngine::Run::pumpSession(IMMDeviceEnumerator* e, const Rout
         const DWORD w = WaitForMultipleObjects(3, events, FALSE, kRenderWaitMs);
         if (w == WAIT_OBJECT_0 + 1) {
             const HRESULT hrPeriod = processPeriod(s);
-            if (FAILED(hrPeriod)) return SessionOutcome{SessionEnd::Failed, hrPeriod, s.failStep};
+            if (FAILED(hrPeriod)) {
+                // 결과(HRESULT, 단계)는 페이드아웃 전에 정해 둔다 (페이드아웃 중 대상 쪽 실패가 failStep을 바꿀 수 있다)
+                const SessionOutcome failed{SessionEnd::Failed, hrPeriod, s.failStep};
+                // 원본이 빠졌으면(원본 쪽 단계가 장치 없음 오류로 실패) 대상이 살아 있는 한 페이드아웃한 뒤 끝낸다.
+                // 그러지 않으면 closeSession의 Stop이 사용자 볼륨으로 써 둔 대상 큐를 중간에서 끊어 '틱' 소리가 난다.
+                // 대상 상태 읽기(GetState)는 wake 경로처럼 드문 경로라 오디오 루프 안에서도 허용한다 (파일 머리 주석).
+                if (s.sourceFailed && isDeviceGone(hrPeriod) && isDeviceActive(s.dstDev.get())) {
+                    // 이번 주기는 대상 쓰기 전에 끝났다. 렌더 이벤트를 다시 켜 fadeOut이 다음 이벤트를 기다리지 않고
+                    // 이번 주기 몫부터 쓰게 한다. 렌더 목표가 장치 주기의 2배보다 작으면(예: '짧게'에서 주기 10ms인
+                    // 장치는 15ms) 한 주기를 건너뛰는 동안 대상이 굶어 끊기기 때문이다.
+                    // 남은 신호는 다음 세션을 열 때 ResetEvent가 지운다.
+                    SetEvent(renderEvent_);
+                    fadeOut(s);
+                }
+                return failed;
+            }
+            if (s.runningPublished && !s.deferredWritten && !s.deferredLog.empty()) {
+                // 조용한 재시도로 연 세션이 Running이 됐다: 미뤄 둔 열기 기록을 지금 한 번 남긴다 (파일 머리 주석의 예외).
+                // 세션이 오래 돌거나 강제로 끝나도 장치 ID·형식·주기·버퍼 설정이 기록에 남게 한다.
+                logLine(L"엔진: 다시 시도하던 세션이 동작을 시작함 (미뤄 둔 세션 열기 기록)");
+                writeDeferredLog(s);
+                s.deferredWritten = true;  // 비우지는 않는다 (루프 안에서 해제하지 않게)
+            }
             continue;
         }
         if (w == WAIT_OBJECT_0) {
@@ -935,24 +989,29 @@ WakeCheck MirrorEngine::Run::checkRouteOnWake(IMMDeviceEnumerator* e, const Rout
 }
 
 // 렌더 이벤트 한 번 처리. 할당·로그·기다리는 잠금 없음.
+// 원본 쪽 단계(1~3)가 실패하면 endPeriodOnSourceFailure가 정한다. 보통은 failStep을 남기고 주기를 끝낸다.
+// 페이드아웃 중이면 원본이 빠진 것으로 보고(sourceGone) 남은 원본 단계를 건너뛰어 대상 쓰기로 가고, 그 뒤 주기는
+// 원본 쪽 단계를 처음부터 건너뛴다 (lag 0). 그래서 파이프라인에 남은 소리로 페이드아웃 램프를 쓴다.
+// 대상 쪽 단계(4)가 실패하면 언제나 바로 끝낸다.
 HRESULT MirrorEngine::Run::processPeriod(Session& s) {
     // ---- 1) 캡처 비우기: GetNextPacketSize -> GetBuffer -> pushCapture -> ReleaseBuffer 반복 ----
     bool timestampError = false;  // 이번 주기에 타임스탬프를 쓸 수 없는 패킷이 있었다
     UINT32 nextFrames = 0;
-    HRESULT hr = s.capture->GetNextPacketSize(&nextFrames);
-    if (FAILED(hr)) {
-        s.failStep = L"원본 GetNextPacketSize";
-        return hr;
+    HRESULT hr = S_OK;
+    if (!s.sourceGone) {
+        hr = s.capture->GetNextPacketSize(&nextFrames);
+        if (FAILED(hr) && endPeriodOnSourceFailure(s, L"원본 GetNextPacketSize")) return hr;
     }
-    for (int count = 0; nextFrames != 0 && count < kMaxPacketsPerPeriod; ++count) {
+    // 원본이 빠졌으면(이번에 페이드아웃 중 실패한 것 포함) 꺼내지 않는다
+    for (int count = 0; !s.sourceGone && nextFrames != 0 && count < kMaxPacketsPerPeriod; ++count) {
         BYTE* data = nullptr;
         UINT32 frames = 0;
         DWORD flags = 0;
         UINT64 qpcPosition = 0;  // 패킷 첫 프레임을 장치가 기록한 시각 (QPC, 100ns 단위)
         hr = s.capture->GetBuffer(&data, &frames, &flags, nullptr, &qpcPosition);
         if (FAILED(hr)) {
-            s.failStep = L"원본 GetBuffer";
-            return hr;
+            if (endPeriodOnSourceFailure(s, L"원본 GetBuffer")) return hr;
+            break;
         }
         if (hr == AUDCLNT_S_BUFFER_EMPTY) break;  // 꺼낸 패킷이 없으므로 ReleaseBuffer도 하지 않는다
         if (frames > 0) {
@@ -969,15 +1028,16 @@ HRESULT MirrorEngine::Run::processPeriod(Session& s) {
                 s.lastPacketFrames = frames;
             }
         }
+        // GetBuffer가 성공한 뒤 ReleaseBuffer가 실패해도 원본 실패로 본다
         hr = s.capture->ReleaseBuffer(frames);
         if (FAILED(hr)) {
-            s.failStep = L"원본 ReleaseBuffer";
-            return hr;
+            if (endPeriodOnSourceFailure(s, L"원본 ReleaseBuffer")) return hr;
+            break;
         }
         hr = s.capture->GetNextPacketSize(&nextFrames);
         if (FAILED(hr)) {
-            s.failStep = L"원본 GetNextPacketSize";
-            return hr;
+            if (endPeriodOnSourceFailure(s, L"원본 GetNextPacketSize")) return hr;
+            break;
         }
     }
 
@@ -985,11 +1045,12 @@ HRESULT MirrorEngine::Run::processPeriod(Session& s) {
     //   lag = (now - 마지막 패킷 첫 프레임 시각) x srcRate / 10^7 - 그 패킷 프레임 수.
     //   쓸지와 범위는 LagGuard가 정한다: 처음 1초(첫 측정부터)는 재기만 하고 0.
     //   타임스탬프 오류, 범위 [-5ms, 목표 버퍼 - 2ms] 밖, 끊김 되풀이면 이번 세션은 0.
+    //   원본이 빠졌으면(sourceGone) 재지 않고 0이다 (타임스탬프 오류도 알리지 않는다).
     const int64_t nowCounter = qpcCounter();
     const double nowSec = qpcSeconds(nowCounter - s.startCounter, s.qpcFreq);  // 세션 시작 기준 초
-    if (timestampError) s.lagGuard.disableForTimestampError(nowSec);
+    if (timestampError && !s.sourceGone) s.lagGuard.disableForTimestampError(nowSec);
     double lagFrames = 0.0;
-    if (s.lagGuard.enabled() && s.haveTimestamp) {
+    if (!s.sourceGone && s.lagGuard.enabled() && s.haveTimestamp) {
         const int64_t nowHns = qpcToHns(nowCounter, s.qpcFreq);
         const double sinceFirstFrameHns = static_cast<double>(nowHns - static_cast<int64_t>(s.lastQpc));
         const double raw = sinceFirstFrameHns * s.srcRate / 1e7 - static_cast<double>(s.lastPacketFrames);
@@ -1001,7 +1062,7 @@ HRESULT MirrorEngine::Run::processPeriod(Session& s) {
     }
 
     // ---- 3) 원본 무음 유지: 버퍼 빈 곳을 SILENT로 채운다 ----
-    if (s.keepAlive) {
+    if (!s.sourceGone && s.keepAlive) {
         UINT32 keepPadding = 0;
         HRESULT hrKeep = s.keepClient->GetCurrentPadding(&keepPadding);
         if (SUCCEEDED(hrKeep) && keepPadding < s.keepBufFrames) {
@@ -1012,12 +1073,13 @@ HRESULT MirrorEngine::Run::processPeriod(Session& s) {
         }
         if (FAILED(hrKeep)) {
             if (isDeviceGone(hrKeep)) {
-                s.failStep = L"원본 무음 유지 스트림";
-                return hrKeep;
+                // 원본 장치가 빠졌다 (페이드아웃 중이면 sourceGone이 켜지고 대상 쓰기로 간다)
+                if (endPeriodOnSourceFailure(s, L"원본 무음 유지 스트림")) return hrKeep;
+            } else {
+                // 무음 유지는 없어도 동작한다. 이번 세션에서는 끄고, 기록은 세션을 닫을 때 한다.
+                s.keepAlive = false;
+                s.keepAliveHr = hrKeep;
             }
-            // 무음 유지는 없어도 동작한다. 이번 세션에서는 끄고, 기록은 세션을 닫을 때 한다.
-            s.keepAlive = false;
-            s.keepAliveHr = hrKeep;
         }
     }
 
@@ -1059,18 +1121,22 @@ HRESULT MirrorEngine::Run::processPeriod(Session& s) {
     s.lastPadding = padding;
     s.lastWritten = toWrite;
     // 모자람 누계를 알린다: lag를 쓰는 동안 10초 안에 두 번 늘면 lag가 치우친 것으로 보고 이번 세션은 lag 0
-    // (처음 측정 기간의 모자람은 lag를 쓰지 않았으므로 세지 않는다)
-    s.lagGuard.noteUnderruns(s.pipeline.stats().underruns, nowSec);
+    // (처음 측정 기간의 모자람은 lag를 쓰지 않았으므로 세지 않는다). 원본이 빠진 뒤에는 알리지 않는다:
+    // lag 0으로 남은 소리를 다 쓰다 나는 모자람은 lag 탓이 아니다.
+    if (!s.sourceGone) s.lagGuard.noteUnderruns(s.pipeline.stats().underruns, nowSec);
 
     // ---- 5) 상태 ----
     publishLevels(s, padding + toWrite);
     return S_OK;
 }
 
-// 세션을 끝내기 전 페이드아웃 (stop 신호를 받았을 때와, 경로가 바뀌어 끝낼 때. stopRequested_는 건드리지 않는다).
+// 세션을 끝내기 전 페이드아웃 (stop 신호를 받았을 때, 경로가 바뀌어 끝낼 때, 원본이 빠져 오류로 끝낼 때.
+// stopRequested_는 건드리지 않는다).
 // 볼륨을 0으로 내리고(20ms 램프), 시작한 뒤에 쓴 소리를 장치가 30ms 이상 재생할 때까지 렌더를 이어 간 뒤 돌아온다.
 // 시작 순간 큐에 있던 소리가 먼저 재생되므로, 쓴 양만 세면 램프가 재생되기 전에 Stop해서 '퍽' 소리가 날 수 있다.
-// 그래서 '쓴 양 - 쓰기 전 padding'(= 재생된 새 소리)을 본다. 렌더가 실패하면(장치가 빠짐 등) 바로 돌아온다.
+// 그래서 '쓴 양 - 쓰기 전 padding'(= 재생된 새 소리)을 본다.
+// 원본 쪽 단계가 실패하면(원본이 빠짐) processPeriod가 원본 단계를 건너뛰고 파이프라인에 남은 소리로 램프를 쓴다.
+// 소리가 모자라면 underrun의 2ms 꼬리 페이드 뒤 무음이 된다. 대상 쪽 단계가 실패하면(대상이 빠짐 등) 바로 돌아온다.
 void MirrorEngine::Run::fadeOut(Session& s) {
     if (!s.pipeline.stats().flowing) return;  // 소리가 나가고 있지 않으면 큐에는 무음뿐이다
     s.fadingOut = true;
@@ -1128,7 +1194,8 @@ void MirrorEngine::Run::closeSession(const RouteDecision& d, Session& s, const S
     }
 
     // 조용한 재시도로 미뤄 둔 열기 기록을 먼저 남긴다. 기록 시각은 지금이므로 연 시점을 함께 적는다.
-    if (!s.deferredLog.empty()) {
+    // Running이 된 뒤 pumpSession이 이미 남겼으면(deferredWritten) 머리 줄과 함께 건너뛴다.
+    if (!s.deferredWritten && !s.deferredLog.empty()) {
         logLine(L"엔진: 다시 시도하는 중이라 미뤄 둔 세션 열기 기록 (%.1f초 전에 엶)", seconds);
         writeDeferredLog(s);
     }
