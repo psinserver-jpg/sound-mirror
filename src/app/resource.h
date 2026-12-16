@@ -1,5 +1,5 @@
 #pragma once
-// 리소스 ID (app.rc와 코드가 함께 쓴다). ASCII만.
+// Resource IDs shared by app.rc and the code. app.rc includes this file: keep it ASCII only.
 
 #define IDD_MAIN 100
 #define IDI_APP 101

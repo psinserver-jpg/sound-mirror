@@ -1,0 +1,71 @@
+// SoundMirror resources.
+// ASCII only (rc.exe and windres read this file in different code pages).
+// All visible Korean text is set from code with SetDlgItemTextW / SetWindowTextW.
+
+#include <winresrc.h>
+#include "resource.h"
+
+LANGUAGE LANG_NEUTRAL, SUBLANG_NEUTRAL
+
+IDI_APP ICON "icon.ico"
+
+// CREATEPROCESS_MANIFEST_RESOURCE_ID (1), RT_MANIFEST (24)
+1 24 "app.manifest"
+
+// About 260 x 205 dialog units. Widths leave room for Korean text in Malgun Gothic 9pt
+// (status: 2 lines, hint: 3 lines). WS_GROUP is explicit so rc.exe and windres agree.
+IDD_MAIN DIALOGEX 0, 0, 260, 205
+STYLE DS_SETFONT | DS_CENTER | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX
+CAPTION "SoundMirror"
+CLASS "SoundMirrorMainWnd"
+FONT 9, "Malgun Gothic", 400, 0, 0x1
+BEGIN
+    LTEXT           "", IDC_SOURCE_LABEL, 7, 7, 246, 9, SS_NOPREFIX | WS_GROUP
+    COMBOBOX        IDC_SOURCE, 7, 17, 246, 100, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
+
+    LTEXT           "", IDC_TARGET_LABEL, 7, 36, 246, 9, SS_NOPREFIX | WS_GROUP
+    COMBOBOX        IDC_TARGET, 7, 46, 246, 100, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
+
+    LTEXT           "", IDC_VOLUME_LABEL, 7, 69, 64, 9, SS_NOPREFIX | WS_GROUP
+    CONTROL         "", IDC_VOLUME, "msctls_trackbar32", TBS_HORZ | TBS_NOTICKS | WS_TABSTOP, 73, 66, 148, 15
+    LTEXT           "", IDC_VOLUME_VALUE, 225, 69, 28, 9, SS_NOPREFIX | WS_GROUP
+
+    LTEXT           "", IDC_LATENCY_LABEL, 7, 90, 64, 9, SS_NOPREFIX | WS_GROUP
+    COMBOBOX        IDC_LATENCY, 73, 88, 180, 100, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
+
+    PUSHBUTTON      "", IDC_START, 7, 108, 62, 20, WS_GROUP | WS_TABSTOP
+    LTEXT           "", IDC_STATUS, 75, 110, 178, 18, SS_NOPREFIX | WS_GROUP
+
+    AUTOCHECKBOX    "", IDC_START_ON_LAUNCH, 7, 136, 246, 10, WS_GROUP | WS_TABSTOP
+    AUTOCHECKBOX    "", IDC_AUTOSTART, 7, 150, 246, 10, WS_TABSTOP
+
+    CONTROL         "", -1, "Static", SS_ETCHEDHORZ | WS_GROUP, 7, 167, 246, 1
+    LTEXT           "", IDC_HINT, 7, 173, 246, 26, SS_NOPREFIX | WS_GROUP
+END
+
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION 1,0,0,0
+ PRODUCTVERSION 1,0,0,0
+ FILEFLAGSMASK VS_FFI_FILEFLAGSMASK
+ FILEFLAGS 0x0L
+ FILEOS VOS_NT_WINDOWS32
+ FILETYPE VFT_APP
+ FILESUBTYPE VFT2_UNKNOWN
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "041204b0"
+        BEGIN
+            VALUE "FileDescription", "SoundMirror"
+            VALUE "FileVersion", "1.0.0.0"
+            VALUE "InternalName", "SoundMirror"
+            VALUE "OriginalFilename", "SoundMirror.exe"
+            VALUE "ProductName", "SoundMirror"
+            VALUE "ProductVersion", "1.0.0.0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0412, 1200
+    END
+END
