@@ -1,0 +1,379 @@
+// 캡처 패킷 -> 렌더 버퍼 구현 (계획서 Task 6)
+//
+// 용어 (모두 입력 프레임 단위)
+// - buffered = resampler.bufferedFrames()
+// - lag      = render 인자 captureLagFrames를 [0, maxPacketFrames]로 자른 값.
+//              원본 장치가 이미 재생했지만 아직 캡처 패킷으로 오지 않은 양
+// - total    = buffered + lag. 클럭 보정은 total로 한다 (패킷 주기 톱니가 없다)
+// - need     = 이번 render가 꺼낼 입력 프레임 수 (frames x nominalStep x (1 + adjust))
+//
+// 클럭 보정 제어기는 pull 뒤의 total을 잰다 (5번). 그래서 흐름 시작·넘침·다시 맞추기도
+// "이번 render가 need만큼 꺼낸 뒤 total = 목표"가 되게 맞추고, 제어기 필터도 그 값으로 다시 맞춘다.
+// 이때 제어기가 배운 클럭 차이(적분)는 지우지 않는다 (같은 두 장치라 차이는 그대로다.
+//  지우면 적분 시간 상수 60초 동안 다시 배우느라 채움이 비례항만큼 처진다).
+// (계획서 그대로 pull 전 값으로 맞추면 render 한 번 분량(보통 10ms, 장치가 굶은 뒤에는 25ms)이
+//  모자라서, 멈춤 뒤 곧바로 underrun이 나고 제어기가 가짜 오차로 출발한다.)
+//
+// render 순서
+//   1. 흐르는 중이면 먼저 확인한다
+//      - buffered > 목표 + 여유: overflows++, total - need = 목표가 되게 버림, 5ms 페이드인, 제어기 다시 시작
+//      - 아니고 다시 맞추기 요청: total - need > 목표 + 5ms이면 위와 같이 맞춤. 요청은 지운다
+//   2. priming 중이면: total - need >= 목표(그리고 이번 render를 채울 만큼 buffered)일 때 시작.
+//      넘는 만큼은 버리고, 5ms 페이드인, 제어기 다시 시작. 아니면 무음
+//   3. pull. 모자라면 underrun: 끝 2ms 페이드아웃, 나머지 0, priming으로
+//   4. 페이드인 -> 볼륨 램프 -> 출력 형식 변환
+//   5. 아직 흐르면 drift.update(pull 뒤 buffered + lag, produced x nominalStep)
+//      (1·2에서 맞췄으면 update 대신 drift.resetFill(pull 뒤 buffered + lag): 배운 비율로 이어 간다)
+//
+// 메모리 할당은 configure()에서만 한다. push·render는 할당·잠금 없이 돈다.
+#include "core/mirror_pipeline.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+
+namespace sm {
+
+namespace {
+
+constexpr double kTolMs = 5.0;           // 다시 맞추기 허용 오차
+constexpr double kFadeInMs = 5.0;        // 흐름 시작·넘침·다시 맞추기 뒤 페이드인
+constexpr double kFadeOutMs = 2.0;       // underrun 직전 페이드아웃
+constexpr double kVolumeRampMs = 20.0;   // 볼륨 선형 램프
+constexpr double kRenderChunkMs = 250.0; // render 한 번에 변환하는 최대 길이 (넘으면 나눠 처리)
+constexpr size_t kMinRenderChunkFrames = 1024;
+constexpr double kMaxRateRatio = 1024.0;  // 리샘플러가 받아들이는 inRate/outRate 범위
+constexpr double kMaxCapacityFrames = 9.0e15;  // double -> size_t 변환이 안전한 범위
+
+// ms -> 프레임 (반올림, 최소 1)
+size_t msToFrames(double ms, double rate) {
+    const double frames = std::floor(ms * rate / 1000.0 + 0.5);
+    return frames < 1.0 ? size_t{1} : static_cast<size_t>(frames);
+}
+
+bool validFormat(const StreamFormat& f) {
+    return f.channels > 0 && f.sampleRate > 0 && bytesPerSample(f.sampleType) > 0;
+}
+
+bool finiteNonNegative(double v) { return std::isfinite(v) && v >= 0.0; }
+
+}  // namespace
+
+bool MirrorPipeline::configure(const PipelineConfig& cfg) {
+    cfg_ = cfg;
+    configured_ = false;
+    stats_ = PipelineStats{};
+    flowing_ = false;
+    resyncRequested_ = false;
+    fadeInTotal_ = 0;
+    fadeInPos_ = 0;
+    finishVolumeRamp();
+
+    if (!validFormat(cfg.input) || !validFormat(cfg.output)) return false;
+    if (!finiteNonNegative(cfg.targetBufferMs) || !finiteNonNegative(cfg.maxExtraMs)) return false;
+    if (cfg.maxPacketFrames == 0) return false;
+
+    const double inRate = static_cast<double>(cfg.input.sampleRate);
+    const double outRate = static_cast<double>(cfg.output.sampleRate);
+    const double ratio = inRate / outRate;
+    if (ratio > kMaxRateRatio || ratio < 1.0 / kMaxRateRatio) return false;
+
+    targetFrames_ = cfg.targetBufferMs * inRate / 1000.0;
+    maxExtraFrames_ = cfg.maxExtraMs * inRate / 1000.0;
+    tolFrames_ = kTolMs * inRate / 1000.0;
+    maxLagFrames_ = static_cast<double>(cfg.maxPacketFrames);
+
+    // 입력 채널 -> 출력 채널 (mask 0은 기본 배치로 해석된다)
+    mapper_.configure(cfg.input.channels, cfg.input.channelMask, cfg.output.channels, cfg.output.channelMask);
+
+    // 리샘플러: 출력 채널 수, capacity = 목표 + 넘침 여유 + 패킷 하나 + taps
+    const double taps = static_cast<double>(std::max(cfg.resamplerTaps, 0));
+    const double capacity =
+        std::ceil(targetFrames_ + maxExtraFrames_) + static_cast<double>(cfg.maxPacketFrames) + taps;
+    if (!(capacity < kMaxCapacityFrames)) return false;
+    ResamplerConfig rc;
+    rc.channels = cfg.output.channels;
+    rc.inRate = inRate;
+    rc.outRate = outRate;
+    rc.capacityFrames = static_cast<size_t>(capacity);
+    rc.taps = cfg.resamplerTaps;
+    resampler_.configure(rc);
+    // 리샘플러가 capacity를 줄였거나(한계 초과) 설정을 받아들이지 않았으면 실패.
+    // 받아들였는지는 무음 한 프레임을 넣어 보고 확인한 뒤 되돌린다.
+    if (resampler_.capacityFrames() < rc.capacityFrames) return false;
+    if (resampler_.pushSilence(1) != 1) return false;
+    resampler_.reset();
+
+    DriftConfig dc;
+    dc.sampleRate = inRate;
+    dc.targetFrames = targetFrames_;
+    drift_.configure(dc);
+    resetDrift(targetFrames_);
+
+    const size_t inCh = cfg.input.channels;
+    const size_t outCh = cfg.output.channels;
+    convBuf_.assign(mapper_.isIdentity() ? size_t{0} : cfg.maxPacketFrames * inCh, 0.0f);
+    mapBuf_.assign(cfg.maxPacketFrames * outCh, 0.0f);
+    renderChunkFrames_ = std::max(kMinRenderChunkFrames, msToFrames(kRenderChunkMs, outRate));
+    outBuf_.assign(renderChunkFrames_ * outCh, 0.0f);
+
+    inFrameBytes_ = bytesPerFrame(cfg.input);
+    outFrameBytes_ = bytesPerFrame(cfg.output);
+    fadeInFrames_ = msToFrames(kFadeInMs, outRate);
+    fadeOutFrames_ = msToFrames(kFadeOutMs, outRate);
+    volumeRampFrames_ = msToFrames(kVolumeRampMs, outRate);
+    configured_ = true;
+    return true;
+}
+
+void MirrorPipeline::reset() {
+    resampler_.reset();
+    resetDrift(targetFrames_);
+    flowing_ = false;
+    resyncRequested_ = false;
+    fadeInTotal_ = 0;
+    fadeInPos_ = 0;
+    finishVolumeRamp();
+}
+
+void MirrorPipeline::setVolume(float linear) {
+    float v = linear;
+    if (!(v > 0.0f)) v = 0.0f;  // 음수·NaN
+    if (v > 1.0f) v = 1.0f;
+    if (v == volumeTarget_) return;  // 같은 값을 매 주기 불러도 램프를 다시 시작하지 않는다
+    volumeTarget_ = v;
+    if (!configured_ || !flowing_) {
+        // 무음을 내는 중이면 클릭이 날 일이 없으니 바로 바꾼다
+        finishVolumeRamp();
+        return;
+    }
+    volumeRampLeft_ = volumeRampFrames_;
+    volumeStep_ = (static_cast<double>(v) - volume_) / static_cast<double>(volumeRampFrames_);
+}
+
+void MirrorPipeline::pushCapture(const void* data, size_t frames, bool silent) {
+    if (!configured_ || frames == 0) return;
+    if (data == nullptr) silent = true;
+    const unsigned char* src = static_cast<const unsigned char*>(data);
+    const size_t inCh = cfg_.input.channels;
+    size_t done = 0;
+    while (done < frames) {
+        const size_t n = std::min(frames - done, cfg_.maxPacketFrames);
+        makeRoom(n);
+        if (silent) {
+            resampler_.pushSilence(n);
+        } else {
+            const unsigned char* p = src + done * inFrameBytes_;
+            if (mapper_.isIdentity()) {
+                toFloat(p, cfg_.input.sampleType, mapBuf_.data(), n * inCh);
+            } else {
+                toFloat(p, cfg_.input.sampleType, convBuf_.data(), n * inCh);
+                mapper_.process(convBuf_.data(), mapBuf_.data(), n);
+            }
+            resampler_.push(mapBuf_.data(), n);
+        }
+        done += n;
+    }
+}
+
+void MirrorPipeline::noteDiscontinuity() {
+    ++stats_.discontinuities;
+    resyncRequested_ = true;
+}
+
+void MirrorPipeline::render(void* out, size_t frames, double captureLagFrames) {
+    if (out == nullptr || frames == 0) return;
+    if (!configured_) {
+        // 형식을 믿을 수 없으면 출력 형식 크기만큼 0을 쓴다 (채널 0개면 0바이트)
+        std::memset(out, 0, frames * static_cast<size_t>(bytesPerFrame(cfg_.output)));
+        return;
+    }
+    double lag = captureLagFrames;
+    if (!(lag > 0.0)) lag = 0.0;  // 음수·NaN
+    if (lag > maxLagFrames_) lag = maxLagFrames_;
+
+    // 흐름 시작·넘침·다시 맞추기 뒤에는 클럭 보정 제어기의 필터를 이번 render가 끝난 뒤의 total로 맞춘다.
+    // 제어기는 늘 pull 뒤의 total을 재므로, 같은 시점의 값으로 맞춰야 가짜 오차가 생기지 않는다.
+    // 맞춘 render는 비율 보정 없이(adjust 0) 꺼내고, 5번에서 배운 비율로 다시 시작한다.
+    bool restartDrift = false;
+
+    // 1. 흐르는 중이면 먼저 확인한다
+    if (flowing_) {
+        const double buffered = resampler_.bufferedFrames();
+        if (buffered > targetFrames_ + maxExtraFrames_) {
+            // 넘침: 이번 render 뒤 total이 목표가 되게 앞쪽을 버린다
+            ++stats_.overflows;
+            restartDrift = true;
+            resampler_.setRatioAdjust(0.0);  // 이번 render는 보정 없이 꺼낸다 (5번에서 다시 정함)
+            trimToTarget(lag, inputNeededFor(frames));
+            startFadeIn();
+            resyncRequested_ = false;
+        } else if (resyncRequested_) {
+            // 소리가 이미 끊긴 순간이라 한 번 더 건너뛰어도 티가 안 난다
+            if (buffered + lag - inputNeededFor(frames) > targetFrames_ + tolFrames_) {
+                restartDrift = true;
+                resampler_.setRatioAdjust(0.0);
+                trimToTarget(lag, inputNeededFor(frames));
+                startFadeIn();
+            }
+            resyncRequested_ = false;
+        }
+    }
+
+    // 2. priming 중이면, 이번 render가 꺼낸 뒤에도 total이 목표 이상 남을 때 흐름을 시작한다
+    if (!flowing_) {
+        const double buffered = resampler_.bufferedFrames();
+        const double need = static_cast<double>(frames) * resampler_.nominalStep();  // 시작하면 adjust 0
+        const double lookahead = static_cast<double>(resampler_.filterDelayFrames());
+        if (buffered + lag - need >= targetFrames_ && buffered >= need + lookahead) {
+            flowing_ = true;
+            restartDrift = true;
+            resampler_.setRatioAdjust(0.0);
+            trimToTarget(lag, need);  // 넘는 만큼(render 한 주기 이하)은 버려 목표 지연에서 시작한다
+            startFadeIn();
+            resyncRequested_ = false;
+        } else {
+            std::memset(out, 0, frames * outFrameBytes_);
+            finishVolumeRamp();
+            return;
+        }
+    }
+
+    // 3~4. 꺼내기 -> 페이드인 -> 볼륨 -> 출력 형식. 긴 요청은 renderChunkFrames_씩 나눈다
+    const size_t outCh = cfg_.output.channels;
+    unsigned char* dst = static_cast<unsigned char*>(out);
+    float* buf = outBuf_.data();
+    size_t produced = 0;
+    bool starved = false;
+    size_t left = frames;
+    while (left > 0) {
+        const size_t chunk = std::min(left, renderChunkFrames_);
+        size_t got = 0;
+        if (!starved) {
+            got = resampler_.pull(buf, chunk);
+            produced += got;
+            if (got < chunk) {
+                // 모자람: 끝을 짧게 줄이고 나머지는 무음, priming으로 돌아간다
+                starved = true;
+                ++stats_.underruns;
+                fadeOutTail(buf, got);
+                flowing_ = false;
+            }
+        }
+        if (got < chunk) std::fill(buf + got * outCh, buf + chunk * outCh, 0.0f);
+        applyGains(buf, chunk);
+        fromFloat(buf, cfg_.output.sampleType, dst, chunk * outCh);
+        dst += chunk * outFrameBytes_;
+        left -= chunk;
+    }
+
+    // 5. 클럭 보정 (total = pull 뒤 buffered + lag)
+    if (flowing_) {
+        const double total = resampler_.bufferedFrames() + lag;
+        if (restartDrift) {
+            resampler_.setRatioAdjust(drift_.resetFill(total));
+        } else {
+            const double elapsed = static_cast<double>(produced) * resampler_.nominalStep();
+            resampler_.setRatioAdjust(drift_.update(total, elapsed));
+        }
+    }
+}
+
+PipelineStats MirrorPipeline::stats() const {
+    PipelineStats s = stats_;
+    s.flowing = configured_ && flowing_;
+    if (configured_) {
+        const double frames = flowing_ ? drift_.filteredFill() : resampler_.bufferedFrames();
+        s.bufferedMs = frames * 1000.0 / static_cast<double>(cfg_.input.sampleRate);
+    } else {
+        s.bufferedMs = 0.0;
+    }
+    s.driftPpm = drift_.adjust() * 1e6;
+    return s;
+}
+
+double MirrorPipeline::bufferedMs() const {
+    if (!configured_) return 0.0;
+    return resampler_.bufferedFrames() * 1000.0 / static_cast<double>(cfg_.input.sampleRate);
+}
+
+double MirrorPipeline::inputNeededFor(size_t frames) const {
+    return static_cast<double>(frames) * resampler_.nominalStep() * (1.0 + resampler_.ratioAdjust());
+}
+
+void MirrorPipeline::trimToTarget(double lag, double need) {
+    const double buffered = resampler_.bufferedFrames();
+    const double lookahead = static_cast<double>(resampler_.filterDelayFrames());
+    // lag이 비정상적으로 커도 이번 render는 채울 수 있게 need + lookahead는 남긴다
+    discardInput(std::min(buffered + lag - need - targetFrames_, buffered - need - lookahead));
+}
+
+void MirrorPipeline::discardInput(double frames) {
+    // 소수점 아래는 버리지 않는다 (요청보다 더 버리면 이번 render가 한 프레임 모자랄 수 있다)
+    if (!(frames >= 1.0)) return;
+    resampler_.discard(static_cast<size_t>(frames));
+}
+
+void MirrorPipeline::makeRoom(size_t frames) {
+    // 저장할 수 있는 양 = floor(capacity - buffered)
+    const double room =
+        std::floor(static_cast<double>(resampler_.capacityFrames()) - resampler_.bufferedFrames());
+    const double shortBy = static_cast<double>(frames) - room;
+    if (shortBy > 0.0) resampler_.discard(static_cast<size_t>(shortBy));
+}
+
+void MirrorPipeline::resetDrift(double totalFrames) {
+    drift_.reset(totalFrames);
+    resampler_.setRatioAdjust(drift_.adjust());
+}
+
+void MirrorPipeline::startFadeIn() {
+    fadeInTotal_ = fadeInFrames_;
+    fadeInPos_ = 0;
+}
+
+void MirrorPipeline::finishVolumeRamp() {
+    volume_ = static_cast<double>(volumeTarget_);
+    volumeStep_ = 0.0;
+    volumeRampLeft_ = 0;
+}
+
+void MirrorPipeline::applyGains(float* buf, size_t frames) {
+    const size_t nch = cfg_.output.channels;
+    size_t i = 0;
+    // 페이드인이나 볼륨 램프가 진행 중인 프레임은 하나씩 이득을 계산한다
+    for (; i < frames && (fadeInPos_ < fadeInTotal_ || volumeRampLeft_ > 0); ++i) {
+        double g = 1.0;
+        if (fadeInPos_ < fadeInTotal_) {
+            g = static_cast<double>(fadeInPos_) / static_cast<double>(fadeInTotal_);
+            ++fadeInPos_;
+        }
+        if (volumeRampLeft_ > 0) {
+            --volumeRampLeft_;
+            volume_ = volumeRampLeft_ == 0 ? static_cast<double>(volumeTarget_) : volume_ + volumeStep_;
+        }
+        const float gain = static_cast<float>(g * volume_);
+        float* f = buf + i * nch;
+        for (size_t c = 0; c < nch; ++c) f[c] *= gain;
+    }
+    // 나머지는 일정한 볼륨
+    if (i < frames && volume_ != 1.0) {
+        const float gain = static_cast<float>(volume_);
+        for (size_t k = i * nch; k < frames * nch; ++k) buf[k] *= gain;
+    }
+}
+
+void MirrorPipeline::fadeOutTail(float* buf, size_t produced) const {
+    const size_t m = std::min(produced, fadeOutFrames_);
+    if (m == 0) return;
+    const size_t nch = cfg_.output.channels;
+    const size_t first = produced - m;
+    for (size_t j = 0; j < m; ++j) {
+        // (m-1)/m 에서 0까지 선형으로 줄인다. 마지막 프레임이 0이라 뒤의 무음과 이어진다
+        const float g = static_cast<float>(static_cast<double>(m - 1 - j) / static_cast<double>(m));
+        float* f = buf + (first + j) * nch;
+        for (size_t c = 0; c < nch; ++c) f[c] *= g;
+    }
+}
+
+}  // namespace sm

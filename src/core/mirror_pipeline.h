@@ -58,20 +58,49 @@ public:
 
 private:
     // --- private 멤버는 구현에 맞게 바꿔도 된다 ---
+    // 이번 render가 꺼낼 출력 frames를 만드는 데 드는 입력 프레임 수 (지금 비율 기준)
+    double inputNeededFor(size_t frames) const;
+    // 이번 render가 need만큼 꺼낸 뒤 total(= buffered + lag)이 목표가 되도록 앞쪽을 버린다.
+    // 이번 render를 채울 만큼(need + lookahead)은 남긴다.
+    void trimToTarget(double lag, double need);
+    // 리샘플러 앞쪽(가장 오래된 입력)을 frames만큼 버린다 (소수점 아래는 남긴다, 1 미만이면 아무것도 안 함)
+    void discardInput(double frames);
+    // 저장할 자리가 frames보다 모자라면 가장 오래된 입력부터 버린다 (세지 않는다)
+    void makeRoom(size_t frames);
+    // 클럭 보정 제어기(배운 비율 포함)와 리샘플러 비율을 함께 초기화한다. configure·reset에서만 쓴다
+    void resetDrift(double totalFrames);
+    void startFadeIn();
+    // 볼륨 램프를 끝낸 값으로 맞춘다 (무음을 내는 동안에는 램프가 필요 없다)
+    void finishVolumeRamp();
+    // 페이드인 -> 볼륨 램프 (float 버퍼, 출력 채널, frames 프레임)
+    void applyGains(float* buf, size_t frames);
+    // underrun 직전: 마지막 min(produced, 2ms) 프레임을 선형으로 줄인다
+    void fadeOutTail(float* buf, size_t produced) const;
+
     PipelineConfig cfg_{};
     ChannelMapper mapper_;
     StreamResampler resampler_;
     DriftController drift_;
-    std::vector<float> convBuf_;  // 입력 float (입력 채널)
-    std::vector<float> mapBuf_;   // 채널 매핑 결과 (출력 채널)
-    std::vector<float> outBuf_;   // 렌더용 float (출력 채널)
-    double targetFrames_ = 0;
-    double maxExtraFrames_ = 0;
+    std::vector<float> convBuf_;  // 입력 float (입력 채널). 채널 매핑이 identity면 쓰지 않는다
+    std::vector<float> mapBuf_;   // 채널 매핑 결과 (출력 채널) = 리샘플러 입력
+    std::vector<float> outBuf_;   // 렌더용 float (출력 채널), renderChunkFrames_ 프레임
+    size_t renderChunkFrames_ = 0;  // render 한 번에 변환하는 최대 출력 프레임 (넘으면 나눠 처리)
+    size_t inFrameBytes_ = 0;
+    size_t outFrameBytes_ = 0;
+    double targetFrames_ = 0;    // 목표 채움 (입력 프레임)
+    double maxExtraFrames_ = 0;  // 목표보다 이만큼 더 쌓이면 넘침
+    double tolFrames_ = 0;       // 다시 맞추기 허용 오차 (5ms)
+    double maxLagFrames_ = 0;    // lag 상한 (= maxPacketFrames)
     bool flowing_ = false;
     bool resyncRequested_ = false;
-    float volume_ = 1.0f;
-    float volumeTarget_ = 1.0f;
-    size_t fadeInTotal_ = 0;
+    float volumeTarget_ = 1.0f;     // setVolume으로 받은 값 ([0,1])
+    double volume_ = 1.0;           // 지금 곱하는 볼륨
+    double volumeStep_ = 0.0;       // 램프 중 프레임당 변화량
+    size_t volumeRampLeft_ = 0;     // 남은 램프 프레임
+    size_t volumeRampFrames_ = 960; // 20ms (출력 프레임)
+    size_t fadeInFrames_ = 240;     // 5ms (출력 프레임)
+    size_t fadeOutFrames_ = 96;     // 2ms (출력 프레임)
+    size_t fadeInTotal_ = 0;        // 진행 중인 페이드인 길이 (0이면 없음)
     size_t fadeInPos_ = 0;
     PipelineStats stats_{};
     bool configured_ = false;
